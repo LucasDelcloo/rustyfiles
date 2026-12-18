@@ -1852,6 +1852,10 @@ pub struct Settings {
     /// level and the programs that play on it, as EarTrumpet's flyout) instead of with nothing opened out (off). Only with our own
     /// control centre; the wheel over the symbol is the system's volume either way.
     pub dock_volume_mixer: bool,
+    /// A click on the dock's network or battery symbol opens our control centre with that symbol's own list open (the Wi-Fi networks,
+    /// the battery's) instead of with nothing opened out (off): both symbols opened the same panel, so which one was clicked made no
+    /// difference. Only with our own control centre.
+    pub dock_status_opens_detail: bool,
     /// The parts of our control centre the user hid (Settings > Dock): names of `dock::cc_model::PARTS` (a tile, a card, the row of
     /// quick buttons) and of single quick buttons (`Quick::key`). Empty: everything the machine has is shown.
     pub dock_cc_hidden: Vec<String>,
@@ -2542,6 +2546,7 @@ impl Default for Settings {
             dock_own_control_centre: true,
             dock_volume_preview_sound: false,
             dock_volume_mixer: false,
+            dock_status_opens_detail: false,
             dock_cc_hidden: Vec::new(),
             dock_own_calendar: true,
             dock_own_notifications: true,
