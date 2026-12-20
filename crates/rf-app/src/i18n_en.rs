@@ -1247,6 +1247,8 @@ pub const EN: &[(&str, &str)] = &[
     ("PDF açılamadı.", "The PDF could not be opened."),
     ("Açılıyor…", "Opening…"),
     ("Önizleme sayfanın yalnızca başını gösteriyor", "The preview shows only the start of this sheet"),
+    ("Metinde ara", "Find in text"),
+    ("Bulunamadı", "No matches"),
     ("İnternetten indirildiği için Office önizleme göstermiyor; metnini rustyfiles okudu.", "Office shows no preview of a file downloaded from the internet; rustyfiles read its text instead."),
     ("Dosya araması kapalı: Ayarlar'da ad dizinini açın", "File search is off: turn on the name index in Settings"),
     ("Uygulama, dosya ya da web'de ara", "Search apps, files or the web"),
