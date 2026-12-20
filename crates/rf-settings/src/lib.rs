@@ -1809,6 +1809,9 @@ pub struct Settings {
     /// Office's own preview (which starts Word or Excel in the background, and takes seconds). A file downloaded from the internet
     /// is always read here, as Office refuses to show it.
     pub preview_office_reader: OfficeReader,
+    /// The Office text rustyfiles reads is drawn dark on light, like a page, whatever the app's theme (on by default: a sheet or
+    /// a letter reads as on paper).
+    pub preview_office_light: bool,
     /// Folder sizes also on network drives and shares (a discussion of 2026-11-30: off keeps the network quiet while local folders
     /// are measured). Only counts while `calculate_folder_sizes` is on.
     pub folder_sizes_on_network: bool,
@@ -2713,6 +2716,7 @@ impl Default for Settings {
             preview_folder_size_on_request: false,
             preview_compare: false,
             preview_office_reader: OfficeReader::Downloaded,
+            preview_office_light: true,
             folder_sizes_on_network: true,
             folder_sizes_everything: false,
             duplicates_min_mb: 1,

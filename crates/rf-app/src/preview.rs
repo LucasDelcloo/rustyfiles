@@ -283,7 +283,7 @@ fn office_text(id: &'static str, text: &str, sheet: bool, p: &Palette, window: &
                                 .child(office_grid(&rows, sheet, p)),
                         )
                         // always there while the table is wider than the pane (it hides when the table fits): the bar is how one sees there is more
-                        .child(Scrollbar::horizontal((id, i), &scroll, ScrollbarMode::Always)),
+                        .child(Scrollbar::horizontal((id, i), &scroll, ScrollbarMode::Always).ink(p.text_secondary)),
                 )
             }
         };
@@ -391,8 +391,8 @@ fn sheet_view(id: &'static str, text: &str, p: &Palette, window: &mut Window, cx
                         .track_scroll(&scroll)
                         .when_some(sheet.filter(|s| !s.rows.is_empty()), |d, s| d.child(office_grid(&s.rows, true, p))),
                 )
-                .child(Scrollbar::horizontal((id, 3usize), &scroll, ScrollbarMode::Always))
-                .child(Scrollbar::vertical((id, 4usize), &scroll, ScrollbarMode::Always)),
+                .child(Scrollbar::horizontal((id, 3usize), &scroll, ScrollbarMode::Always).ink(p.text_secondary))
+                .child(Scrollbar::vertical((id, 4usize), &scroll, ScrollbarMode::Always).ink(p.text_secondary)),
         )
         .when(sheet.is_some_and(|s| s.cut), |d| {
             d.child(div().flex_none().pt_1().text_xs().text_color(p.text_secondary).child(t!("Önizleme sayfanın yalnızca başını gösteriyor")))
@@ -738,6 +738,7 @@ impl Preview {
                 .into_any_element()
         } else if let Some(text) = text {
             self.hide_host();
+            let paper = matches!(text, PreviewText::Office(_)).then(|| Self::office_palette(&p, cx)).flatten();
             div()
                 .id("ql-text")
                 .size_full()
@@ -746,10 +747,11 @@ impl Preview {
                 .p_4()
                 .rounded(theme::RADIUS_SM)
                 .bg(p.content_bg)
+                .when_some(paper.as_ref(), |d, lp| d.bg(lp.content_bg).text_color(lp.text))
                 .text_sm()
                 .map(|d| match text {
                     PreviewText::Markdown(doc) => doc.in_pane(d, window),
-                    PreviewText::Office(t) => d.child(office_text("ql-md-office", &t, is_sheet(&e), &p, window, cx)),
+                    PreviewText::Office(t) => d.child(office_text("ql-md-office", &t, is_sheet(&e), paper.as_ref().unwrap_or(&p), window, cx)),
                     PreviewText::Plain(t) if is_table(&e) => d.child(table_preview("ql-table", &t, &e.ext, &p)),
                     PreviewText::Plain(t) => d.font_family("Cascadia Mono")
                         .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
@@ -1276,6 +1278,17 @@ impl Preview {
     /// Whether the line "downloaded from the internet" goes over `path`'s text: it was read here because Office refuses it.
     fn shows_downloaded_note(&self, path: &Path) -> bool {
         self.read_by_us(path) && self.downloaded.as_deref() == Some(path)
+    }
+
+    /// The palette an Office file's text read here is drawn with: the app's, or a light one like a page with the
+    /// `preview_office_light` setting (the accent kept, so the table heads keep the user's colour).
+    fn office_palette(p: &Palette, cx: &App) -> Option<Palette> {
+        // (the light theme's own background lets the window's backdrop through, which over a dark window is grey: a page is white)
+        cx.global::<crate::settings::Settings>().preview_office_light.then(|| {
+            let mut paper = Palette::light();
+            (paper.accent, paper.content_bg) = (p.accent, gpui::white());
+            paper
+        })
     }
 
     /// Whether `path` should go to a Windows preview handler (Office, PDF, video, fonts…):
@@ -2092,6 +2105,7 @@ impl Preview {
                 // an Office file read here can be 16 sheets of 500 rows: its box shows a bar for how far down one is
                 let sheet = read_by_us && is_sheet(&e);
                 let down = (read_by_us && !sheet).then(|| window.use_keyed_state("preview-text-scroll", cx, |_, _| ScrollHandle::default()).read(cx).clone());
+                let paper = read_by_us.then(|| Self::office_palette(&p, cx)).flatten();
                 let body = div()
                         .id("preview-text")
                         .w_full()
@@ -2107,12 +2121,13 @@ impl Preview {
                         .bg(p.tile_bg)
                         .border_1()
                         .border_color(p.border)
+                        .when_some(paper.as_ref(), |d, lp| d.bg(lp.content_bg).border_color(lp.border).text_color(lp.text))
                         .text_xs()
                         .map(|d| match text {
                             PreviewText::Markdown(doc) => doc.in_pane(d, window),
                             // (a workbook has its own box, below)
                             PreviewText::Office(_) if sheet => d,
-                            PreviewText::Office(t) => d.child(office_text("pv-md-office", t, false, &p, window, cx)),
+                            PreviewText::Office(t) => d.child(office_text("pv-md-office", t, false, paper.as_ref().unwrap_or(&p), window, cx)),
                             PreviewText::Plain(t) if is_table(&e) => d.p_0().child(table_preview("pv-table", t, &e.ext, &p)),
                             PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
                                 .child(code_text(t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
@@ -2137,11 +2152,12 @@ impl Preview {
                             .border_1()
                             .border_color(p.border)
                             .text_xs()
-                            .child(sheet_view("pv-sheet", text, &p, window, cx)),
+                            .when_some(paper.as_ref(), |d, lp| d.bg(lp.content_bg).border_color(lp.border).text_color(lp.text))
+                            .child(sheet_view("pv-sheet", text, paper.as_ref().unwrap_or(&p), window, cx)),
                     )
                 } else {
                     col.child(div().relative().w_full().when(read_by_us, |d| d.flex().flex_col().flex_shrink(1.).min_h(px(160.))).child(body).when_some(down, |d, s| {
-                        d.child(Scrollbar::vertical("preview-text-bar", &s, ScrollbarMode::Always))
+                        d.child(Scrollbar::vertical("preview-text-bar", &s, ScrollbarMode::Always).ink(paper.as_ref().unwrap_or(&p).text_secondary))
                     }))
                 };
             }
