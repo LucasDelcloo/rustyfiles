@@ -66,6 +66,11 @@ pub struct Preview {
     size_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     images: Entity<ImageCache>,
     _task: Option<Task<()>>,
+    /// A Word, Excel or PowerPoint target and whether Windows marked it as downloaded from the internet (`None` while that is read
+    /// off the UI thread). Office's preview handlers refuse such a file, so it is not handed to them and its text, read by
+    /// `rf_win::docs`, is shown in their place (see `rf_win::preview_host::from_the_internet`).
+    internet: Option<(PathBuf, Option<bool>)>,
+    _internet_task: Option<Task<()>>,
     /// Extension → Windows preview-handler lookup result (`None` while looked up off the UI thread).
     handlers: std::collections::HashMap<String, Option<rf_win::preview_host::HandlerLookup>>,
     /// The pane's scrolling, for its scrollbar (issue 401: a long list of details went under the pane's edge with nothing to show
@@ -223,6 +228,22 @@ fn is_playable_entry(path: &Path, e: &Entry, ts_video: Option<&(PathBuf, bool)>)
         && rf_win::preview_host::is_playable(path)
 }
 
+/// The line over an Office file's text read by rustyfiles: why it is text and not the page Office draws.
+fn downloaded_note(p: &Palette) -> AnyElement {
+    div()
+        .w_full()
+        .text_xs()
+        .text_color(p.text_secondary)
+        .child(t!("İnternetten indirildiği için Office önizleme göstermiyor; metnini rustyfiles okudu."))
+        .into_any_element()
+}
+
+/// Word, Excel and PowerPoint files that `rf_win::docs` reads (the extensions its `kind_of` takes for them): the types whose
+/// Office preview handler refuses a file downloaded from the internet.
+fn is_office_doc(e: &Entry) -> bool {
+    matches!(&*e.ext, "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "xltx" | "pptx" | "pptm" | "ppsx" | "potx")
+}
+
 fn is_text_like(e: &Entry) -> bool {
     matches!(icons::category(e), Category::Code | Category::Text)
         || is_table(e)
@@ -328,6 +349,8 @@ impl Preview {
             size_cancel: Default::default(),
             images,
             _task: None,
+            internet: None,
+            _internet_task: None,
             handlers: Default::default(),
             scroll: ScrollHandle::new(),
             host: None,
@@ -973,10 +996,20 @@ impl Preview {
             .into_any_element()
     }
 
+    /// Whether the text shown for `path` is an Office file read by rustyfiles itself (one downloaded from the internet).
+    fn read_by_us(&self, path: &Path) -> bool {
+        self.internet.as_ref().is_some_and(|(ip, marked)| ip == path && *marked == Some(true))
+    }
+
     /// Whether `path` should go to a Windows preview handler (Office, PDF, video, fonts…):
     /// everything we don't preview ourselves, when a handler is registered.
     fn wants_handler(&mut self, path: &Path, e: &Entry, cx: &mut Context<Self>) -> bool {
         if e.is_dir() || e.is_cloud_placeholder() || matches!(icons::category(e), Category::Image) || is_text_like(e) {
+            return false;
+        }
+        // An Office file downloaded from the internet: its handler refuses it, so it gets its text instead (`internet`). While that
+        // is being read the handler waits too, so Word or Excel is not started for a file it will not show.
+        if self.internet.as_ref().is_some_and(|(ip, marked)| ip == path && *marked != Some(false)) {
             return false;
         }
         let ext = e.ext.to_string();
@@ -1137,6 +1170,47 @@ impl Preview {
         // by the path alone (no disk access on the UI thread): a parent named like an archive
         let in_archive = self.target.as_ref().is_some_and(|(path, _)| path.ancestors().skip(1).any(|a| a.as_os_str().len() > 3 && crate::archive_view::is_browsable(a)));
         self.in_archive = in_archive;
+        self.internet = None;
+        self._internet_task = None;
+        if let Some((path, e)) = &self.target
+            && is_office_doc(e)
+            && !e.is_dir()
+            && !e.is_cloud_placeholder()
+            && !in_archive
+            && e.size > 0
+        {
+            // Downloaded from the internet? Then read it here (Office's handler would refuse it, see `internet`).
+            self.internet = Some((path.clone(), None));
+            let (p, ext) = (path.clone(), e.ext.to_string());
+            let work = cx.background_spawn(async move {
+                if !rf_win::preview_host::from_the_internet(&p) {
+                    return (false, None);
+                }
+                let mut head = [0u8; 8];
+                let n = std::fs::File::open(&p).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+                let md = rf_win::docs::kind_of(&ext, &head[..n])
+                    .and_then(|kind| rf_win::docs::read(&p, kind, &|s| crate::i18n::t(s).to_string()).ok())
+                    .map(|doc| match doc {
+                        rf_win::docs::Doc::Markdown(md) => md,
+                        rf_win::docs::Doc::Html(html) => crate::look::viewers::markdown::html_page_as_text(&html),
+                    })
+                    .map(|md| PreviewText::Markdown(crate::look::viewers::markdown::parse(&md)));
+                (true, md)
+            });
+            let p = path.clone();
+            self._internet_task = Some(cx.spawn(async move |this, cx| {
+                let (marked, md) = work.await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.internet.as_ref().is_some_and(|(ip, _)| *ip == p) {
+                        v.internet = Some((p.clone(), Some(marked)));
+                        if let Some(md) = md {
+                            v.text = Some((p, md));
+                        }
+                        cx.notify();
+                    }
+                });
+            }));
+        }
         if let Some((path, e)) = &self.target {
             let p = path.clone();
             let work: Option<Task<Option<Extra>>> = if e.is_dir() || e.is_cloud_placeholder() {
@@ -1690,7 +1764,9 @@ impl Preview {
                 .into_any_element()
         };
         // a text file whose text is shown: no big type icon above it, the text takes the room (issue 800)
-        let text_only = !playable && !icons::has_thumbnail(&e) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
+        // (as is an Office file's text read by rustyfiles: in the place of the page its handler would have drawn)
+        let read_by_us = self.read_by_us(&path);
+        let text_only = !playable && (!icons::has_thumbnail(&e) || read_by_us) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
         // A horizontal line under the picture starts a drag that makes the picture taller or shorter (issue 1133). Where the picture
         // fills the pane (no file details) there is no line: it already takes the pane's whole height.
         let resizable_picture = !fill && !text_only;
@@ -1723,7 +1799,7 @@ impl Preview {
 
         if let Some((tp, text)) = &self.text {
             if *tp == path {
-                col = col.child(
+                col = col.when(read_by_us, |c| c.child(downloaded_note(&p))).child(
                     div()
                         .id("preview-text")
                         .w_full()
