@@ -245,6 +245,9 @@ fn downloaded_note(p: &Palette) -> AnyElement {
 /// wide sheet was cut off with no bar ("you can't scroll sideways, and there is no bar for it", where Excel's own preview could),
 /// and it drew grey on grey. `sheet`: a spreadsheet's cells stay on one line, as in Excel; a Word table's cells wrap.
 fn office_text(id: &'static str, text: &str, sheet: bool, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
+    if sheet {
+        return sheet_view(id, text, p, window, cx);
+    }
     let mut col = v_flex().w_full().gap_3();
     for (i, block) in office_blocks(text).into_iter().enumerate() {
         col = match block {
@@ -281,6 +284,115 @@ fn office_text(id: &'static str, text: &str, sheet: bool, p: &Palette, window: &
         };
     }
     col.into_any_element()
+}
+
+/// One sheet of a workbook read by rustyfiles: its name (from the `## name` heading `rf_win::docs` writes over it), its rows, and
+/// whether the reader stopped before its end (the `*…*` line after it).
+#[derive(Debug, PartialEq)]
+struct OfficeSheet {
+    name: String,
+    rows: Vec<Vec<String>>,
+    cut: bool,
+}
+
+/// The sheets of a workbook's Markdown (`rf_win::docs::xlsx`: a `## name` heading per sheet, its table, `*…*` when cut short).
+fn office_sheets(md: &str) -> Vec<OfficeSheet> {
+    let mut sheets: Vec<OfficeSheet> = Vec::new();
+    for block in office_blocks(md) {
+        match block {
+            OfficeBlock::Text(text) => {
+                for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if let Some(name) = line.strip_prefix("## ") {
+                        let mut plain = String::new();
+                        let mut chars = name.chars();
+                        while let Some(c) = chars.next() {
+                            if c == '\\' { plain.extend(chars.next()) } else { plain.push(c) }
+                        }
+                        sheets.push(OfficeSheet { name: plain, rows: Vec::new(), cut: false });
+                    } else if line == "*…*" {
+                        if let Some(last) = sheets.last_mut() { last.cut = true }
+                    }
+                }
+            }
+            OfficeBlock::Table(rows) => match sheets.last_mut() {
+                Some(last) if last.rows.is_empty() => last.rows = rows,
+                _ => sheets.push(OfficeSheet { name: String::new(), rows, cut: false }),
+            },
+        }
+    }
+    sheets
+}
+
+/// A workbook read by rustyfiles, shown as Excel shows it: its sheets as tabs over one sheet at a time (the user asked for "the
+/// sheets as choices at the top"), the sheet in a box that scrolls both ways, with its two bars always on the box's edges: a bar
+/// under a long table was out of sight until one had scrolled down to its end. The caller gives the height (the box fills it).
+fn sheet_view(id: &'static str, text: &str, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
+    let sheets = office_sheets(text);
+    // which tab is chosen, for which workbook (a cheap print of the text: its length and its start), so another file opens on its
+    // first sheet, scrolled to the top
+    let print = (text.len(), text.chars().take(200).collect::<String>());
+    let chosen = window.use_keyed_state((id, 0usize), cx, |_, _| (print.clone(), 0usize));
+    let scroll = window.use_keyed_state((id, 1usize), cx, |_, _| ScrollHandle::default()).read(cx).clone();
+    if chosen.read(cx).0 != print {
+        chosen.update(cx, |c, _| *c = (print.clone(), 0));
+        scroll.set_offset(point(px(0.), px(0.)));
+    }
+    let at = chosen.read(cx).1.min(sheets.len().saturating_sub(1));
+    let mut tabs = h_flex().flex_none().flex_wrap().gap_1().pb_2();
+    for (i, sheet) in sheets.iter().enumerate() {
+        let on = i == at;
+        let name = if sheet.name.is_empty() { format!("{}", i + 1) } else { sheet.name.clone() };
+        let (chosen, scroll) = (chosen.clone(), scroll.clone());
+        tabs = tabs.child(
+            div()
+                .id((id, 100 + i))
+                .px_3()
+                .py_1()
+                .rounded(theme::RADIUS_SM)
+                .text_color(if on { p.text } else { p.text_secondary })
+                .when(on, |d| d.bg(p.accent.opacity(if p.dark { 0.22 } else { 0.14 })).font_weight(FontWeight::SEMIBOLD))
+                .when(!on, |d| d.hover(|s| s.bg(p.hover)).cursor_pointer())
+                .on_click(move |_, _, cx| {
+                    chosen.update(cx, |c, cx| {
+                        if c.1 != i {
+                            c.1 = i;
+                            scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        }
+                    })
+                })
+                .child(name),
+        );
+    }
+    let sheet = sheets.get(at);
+    v_flex()
+        .size_full()
+        .min_w_0()
+        .when(sheets.len() > 1, |d| d.child(tabs))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(
+                    div()
+                        .id((id, 2usize))
+                        .size_full()
+                        // room on the right and under the grid for the two bars, which lie along the box's own edges
+                        .pr_3()
+                        .pb_3()
+                        .overflow_scroll()
+                        .track_scroll(&scroll)
+                        .when_some(sheet.filter(|s| !s.rows.is_empty()), |d, s| d.child(office_grid(&s.rows, true, p))),
+                )
+                .child(Scrollbar::horizontal((id, 3usize), &scroll, ScrollbarMode::Always))
+                .child(Scrollbar::vertical((id, 4usize), &scroll, ScrollbarMode::Always)),
+        )
+        .when(sheet.is_some_and(|s| s.cut), |d| {
+            d.child(div().flex_none().pt_1().text_xs().text_color(p.text_secondary).child(t!("Önizleme sayfanın yalnızca başını gösteriyor")))
+        })
+        .into_any_element()
 }
 
 /// One table of `office_text`: a head row on the accent's tint, the rows striped, lines between the columns as in a sheet. Each
@@ -624,6 +736,7 @@ impl Preview {
                 .id("ql-text")
                 .size_full()
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .p_4()
                 .rounded(theme::RADIUS_SM)
                 .bg(p.content_bg)
@@ -1802,7 +1915,9 @@ impl Preview {
     /// The pane as it is for one item (what `render` shows under the bar of a pair).
     fn render_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::for_window(window);
-        let mut col = v_flex().id("preview").size_full().p_3().gap_3().overflow_y_scroll().track_scroll(&self.scroll);
+        // (restricted to its axis: a sideways wheel over a table turned into this column's own vertical scroll, so the whole pane
+        // moved while the table scrolled)
+        let mut col = v_flex().id("preview").size_full().p_3().gap_3().overflow_y_scroll().restrict_scroll_to_axis().track_scroll(&self.scroll);
         let Some((path, e)) = self.target.clone() else {
             self.hide_host();
             return col
@@ -1953,12 +2068,17 @@ impl Preview {
         if let Some((tp, text)) = &self.text {
             if *tp == path {
                 // an Office file read here can be 16 sheets of 500 rows: its box shows a bar for how far down one is
-                let down = read_by_us.then(|| window.use_keyed_state("preview-text-scroll", cx, |_, _| ScrollHandle::default()).read(cx).clone());
+                let sheet = read_by_us && is_sheet(&e);
+                let down = (read_by_us && !sheet).then(|| window.use_keyed_state("preview-text-scroll", cx, |_, _| ScrollHandle::default()).read(cx).clone());
                 let body = div()
                         .id("preview-text")
                         .w_full()
-                        .max_h(px(if text_only { 640. } else { 360. }))
+                        .when(!read_by_us, |d| d.max_h(px(if text_only { 640. } else { 360. })))
+                        // an Office file's text is as tall as it is, and gives way (scrolling inside) when the pane has no room
+                        // for it and the details under it (see the sheet's box below)
+                        .when(read_by_us, |d| d.flex_shrink(1.).min_h_0())
                         .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
                         .when_some(down.as_ref(), |d, s| d.track_scroll(s))
                         .p_2()
                         .rounded(theme::RADIUS_SM)
@@ -1968,14 +2088,40 @@ impl Preview {
                         .text_xs()
                         .map(|d| match text {
                             PreviewText::Markdown(doc) => doc.in_pane(d, window),
-                            PreviewText::Office(t) => d.child(office_text("pv-md-office", t, is_sheet(&e), &p, window, cx)),
+                            // (a workbook has its own box, below)
+                            PreviewText::Office(_) if sheet => d,
+                            PreviewText::Office(t) => d.child(office_text("pv-md-office", t, false, &p, window, cx)),
                             PreviewText::Plain(t) if is_table(&e) => d.p_0().child(table_preview("pv-table", t, &e.ext, &p)),
                             PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
                                 .child(code_text(t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
                         });
-                col = col.when(read_by_us, |c| c.child(downloaded_note(&p))).child(div().relative().w_full().child(body).when_some(down, |d, s| {
-                    d.child(Scrollbar::vertical("preview-text-bar", &s, ScrollbarMode::Always))
-                }));
+                col = col.when(read_by_us, |c| c.child(downloaded_note(&p)));
+                col = if let (true, PreviewText::Office(text)) = (sheet, text) {
+                    // a workbook's sheet scrolls in a box of its own (`sheet_view`), of a fixed height: inside the text box, which
+                    // scrolls itself, it grew to the whole sheet and the pane moved with it
+                    col.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            // as tall as the pane has room for, so the file's details stay in sight under it and the pane itself
+                            // does not scroll as well (the user: "no double scrolling, and always the file info under it");
+                            // its floor is for a short window, where the pane scrolls after all
+                            .flex_1()
+                            .min_h(px(220.))
+                            .overflow_hidden()
+                            .p_2()
+                            .rounded(theme::RADIUS_SM)
+                            .bg(p.tile_bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_xs()
+                            .child(sheet_view("pv-sheet", text, &p, window, cx)),
+                    )
+                } else {
+                    col.child(div().relative().w_full().when(read_by_us, |d| d.flex().flex_col().flex_shrink(1.).min_h(px(160.))).child(body).when_some(down, |d, s| {
+                        d.child(Scrollbar::vertical("preview-text-bar", &s, ScrollbarMode::Always))
+                    }))
+                };
             }
         }
         if let Some((xp, x)) = &self.extra {
@@ -2318,6 +2464,16 @@ mod tests {
                     vec!["Paper".into(), "".into(), "".into()],
                 ]),
                 OfficeBlock::Text("\nAfter the table.\n".into()),
+            ]
+        );
+        // a workbook comes apart into its sheets, each with its name (unescaped) and whether it was cut short
+        let book = "## Sales \\#1\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n*…*\n\n## Empty\n\n## Notes\n\n| X |\n| --- |\n| y |\n";
+        assert_eq!(
+            super::office_sheets(book),
+            vec![
+                super::OfficeSheet { name: "Sales #1".into(), rows: vec![vec!["A".into(), "B".into()], vec!["1".into(), "2".into()]], cut: true },
+                super::OfficeSheet { name: "Empty".into(), rows: vec![], cut: false },
+                super::OfficeSheet { name: "Notes".into(), rows: vec![vec!["X".into()], vec!["y".into()]], cut: false },
             ]
         );
         // a line that starts with a bar but has no rule under it stays prose

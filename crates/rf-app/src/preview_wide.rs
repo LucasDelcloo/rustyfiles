@@ -170,6 +170,7 @@ impl Preview {
                     .min_w_0()
                     .h_full()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .p_2()
                     .rounded(theme::RADIUS_SM)
                     .bg(p.tile_bg)
