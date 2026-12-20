@@ -179,6 +179,7 @@ impl Preview {
                     .when(read_by_us, |d| d.child(div().pb_1().child(downloaded_note(&p))))
                     .map(|d| match text {
                         PreviewText::Markdown(doc) => doc.in_pane(d, window),
+                        PreviewText::Office(t) => d.child(office_text("pv-md-office", &t, is_sheet(&e), &p, window, cx)),
                         PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
                             .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
                     })

@@ -4,7 +4,7 @@
 use crate::t;
 use std::path::{Path, PathBuf};
 
-use rf_ui::scrollbar::Scrollbar;
+use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
 use rf_core::{Entry, format};
@@ -51,6 +51,8 @@ pub fn size_cache() -> &'static rf_win::foldersize::FolderSizeCache {
 enum PreviewText {
     Plain(SharedString),
     Markdown(rf_ui::text::Markdown),
+    /// The Markdown `rf_win::docs` made of an Office file, drawn by `office_text`.
+    Office(SharedString),
 }
 
 pub struct Preview {
@@ -238,10 +240,160 @@ fn downloaded_note(p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
+/// An Office file's text read by rustyfiles (`rf_win::docs`), drawn for the pane: its prose as Markdown, and each table as a grid
+/// of its own that scrolls sideways under a scrollbar once it is wider than the pane. The Markdown view's table showed neither: a
+/// wide sheet was cut off with no bar ("you can't scroll sideways, and there is no bar for it", where Excel's own preview could),
+/// and it drew grey on grey. `sheet`: a spreadsheet's cells stay on one line, as in Excel; a Word table's cells wrap.
+fn office_text(id: &'static str, text: &str, sheet: bool, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
+    let mut col = v_flex().w_full().gap_3();
+    for (i, block) in office_blocks(text).into_iter().enumerate() {
+        col = match block {
+            OfficeBlock::Text(md) => {
+                // (parsed once: this runs at every frame)
+                let doc = window.use_keyed_state((id, i), cx, |_, _| (md.clone(), crate::look::viewers::markdown::parse(&md)));
+                if doc.read(cx).0 != md {
+                    doc.update(cx, |d, _| *d = (md.clone(), crate::look::viewers::markdown::parse(&md)));
+                }
+                let doc = doc.read(cx).1.clone();
+                col.child(doc.in_pane(div().id((id, i)).w_full(), window))
+            }
+            OfficeBlock::Table(rows) => {
+                let scroll = window.use_keyed_state((id, i), cx, |_, _| ScrollHandle::default()).read(cx).clone();
+                col.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(
+                            div()
+                                .id((id, i))
+                                .w_full()
+                                // room under the grid for the bar, which lies along the scroll area's own bottom edge
+                                .pb_3()
+                                .overflow_x_scroll()
+                                .restrict_scroll_to_axis()
+                                .track_scroll(&scroll)
+                                .child(office_grid(&rows, sheet, p)),
+                        )
+                        // always there while the table is wider than the pane (it hides when the table fits): the bar is how one sees there is more
+                        .child(Scrollbar::horizontal((id, i), &scroll, ScrollbarMode::Always)),
+                )
+            }
+        };
+    }
+    col.into_any_element()
+}
+
+/// One table of `office_text`: a head row on the accent's tint, the rows striped, lines between the columns as in a sheet. Each
+/// column is as wide as its longest cell (a Word column at most `WORD_COL` wide, its text wrapping inside).
+fn office_grid(rows: &[Vec<String>], sheet: bool, p: &Palette) -> impl IntoElement {
+    const CHAR_PX: f32 = 8.0;
+    const PAD_PX: f32 = 20.0;
+    const SHEET_COL: f32 = 320.0;
+    const WORD_COL: f32 = 260.0;
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<f32> = (0..cols)
+        .map(|c| {
+            let chars = rows.iter().filter_map(|r| r.get(c)).map(|s| s.chars().count()).max().unwrap_or(0).max(4);
+            (chars as f32 * CHAR_PX + PAD_PX).min(if sheet { SHEET_COL } else { WORD_COL })
+        })
+        .collect();
+    let head_bg = p.accent.opacity(if p.dark { 0.22 } else { 0.14 });
+    // as wide as its columns (and the frame's two border pixels): a grid that took the pane's width let its rows run over the
+    // edge unseen by the scroll area around it, which then had nothing to scroll and showed no bar
+    let total = widths.iter().sum::<f32>() + 2.0;
+    let mut grid = v_flex().flex_none().w(px(total)).border_1().border_color(p.border).rounded(theme::RADIUS_SM).overflow_hidden();
+    for (ri, row) in rows.iter().enumerate() {
+        let head = ri == 0;
+        let mut line = h_flex()
+            .items_stretch()
+            .when(head, |d| d.bg(head_bg).font_weight(FontWeight::SEMIBOLD))
+            .when(!head && ri % 2 == 0, |d| d.bg(p.hover))
+            .when(ri > 0, |d| d.border_t_1().border_color(p.divider));
+        for (c, w) in widths.iter().enumerate() {
+            let text = row.get(c).cloned().unwrap_or_default();
+            line = line.child(
+                div()
+                    .w(px(*w))
+                    .flex_none()
+                    .px(px(PAD_PX / 2.0))
+                    .py(px(4.))
+                    .text_color(p.text)
+                    .when(c > 0, |d| d.border_l_1().border_color(p.divider))
+                    .when(sheet, |d| d.whitespace_nowrap().overflow_hidden().text_ellipsis())
+                    .child(text),
+            );
+        }
+        grid = grid.child(line);
+    }
+    grid
+}
+
+/// A piece of the Markdown `rf_win::docs` makes of an Office file: prose, or a table's rows (head first) with its cells unescaped.
+#[derive(Debug, PartialEq)]
+enum OfficeBlock {
+    Text(String),
+    Table(Vec<Vec<String>>),
+}
+
+/// `rf_win::docs` writes each table as `| a | b |` lines with a `| --- |` line under the head (`docs::table`), cells escaped with a
+/// backslash; everything between is Markdown prose.
+fn office_blocks(md: &str) -> Vec<OfficeBlock> {
+    let mut out = Vec::new();
+    let mut text = String::new();
+    let mut lines = md.lines().peekable();
+    while let Some(line) = lines.next() {
+        let is_row = |l: &str| l.trim_start().starts_with('|');
+        let is_rule = |l: &str| l.trim().trim_matches('|').split('|').all(|c| !c.trim().is_empty() && c.trim().chars().all(|ch| ch == '-' || ch == ':'));
+        if is_row(line) && lines.peek().is_some_and(|n| is_row(n) && is_rule(n)) {
+            lines.next();
+            let mut rows = vec![table_cells(line)];
+            while let Some(n) = lines.next_if(|n| is_row(n)) {
+                rows.push(table_cells(n));
+            }
+            if !text.trim().is_empty() {
+                out.push(OfficeBlock::Text(std::mem::take(&mut text)));
+            }
+            text.clear();
+            out.push(OfficeBlock::Table(rows));
+        } else {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    if !text.trim().is_empty() {
+        out.push(OfficeBlock::Text(text));
+    }
+    out
+}
+
+/// The cells of one `| a | b |` line: split on the bars that are not escaped, each cell's backslashes taken off.
+fn table_cells(line: &str) -> Vec<String> {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let mut cells = vec![String::new()];
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => cells.last_mut().unwrap().extend(chars.next()),
+            '|' => cells.push(String::new()),
+            c => cells.last_mut().unwrap().push(c),
+        }
+    }
+    if cells.last().is_some_and(|c| c.trim().is_empty()) {
+        cells.pop();
+    }
+    cells.into_iter().map(|c| c.trim().to_string()).collect()
+}
+
 /// Word, Excel and PowerPoint files that `rf_win::docs` reads (the extensions its `kind_of` takes for them): the types whose
 /// Office preview handler refuses a file downloaded from the internet.
 fn is_office_doc(e: &Entry) -> bool {
     matches!(&*e.ext, "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "xltx" | "pptx" | "pptm" | "ppsx" | "potx")
+}
+
+/// A spreadsheet among them: its cells stay on one line in rustyfiles' reading (`office_text`).
+fn is_sheet(e: &Entry) -> bool {
+    matches!(&*e.ext, "xlsx" | "xlsm" | "xltx")
 }
 
 fn is_text_like(e: &Entry) -> bool {
@@ -478,6 +630,7 @@ impl Preview {
                 .text_sm()
                 .map(|d| match text {
                     PreviewText::Markdown(doc) => doc.in_pane(d, window),
+                    PreviewText::Office(t) => d.child(office_text("ql-md-office", &t, is_sheet(&e), &p, window, cx)),
                     PreviewText::Plain(t) if is_table(&e) => d.child(table_preview("ql-table", &t, &e.ext, &p)),
                     PreviewText::Plain(t) => d.font_family("Cascadia Mono")
                         .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
@@ -1194,7 +1347,7 @@ impl Preview {
                         rf_win::docs::Doc::Markdown(md) => md,
                         rf_win::docs::Doc::Html(html) => crate::look::viewers::markdown::html_page_as_text(&html),
                     })
-                    .map(|md| PreviewText::Markdown(crate::look::viewers::markdown::parse(&md)));
+                    .map(|md| PreviewText::Office(md.into()));
                 (true, md)
             });
             let p = path.clone();
@@ -1799,12 +1952,14 @@ impl Preview {
 
         if let Some((tp, text)) = &self.text {
             if *tp == path {
-                col = col.when(read_by_us, |c| c.child(downloaded_note(&p))).child(
-                    div()
+                // an Office file read here can be 16 sheets of 500 rows: its box shows a bar for how far down one is
+                let down = read_by_us.then(|| window.use_keyed_state("preview-text-scroll", cx, |_, _| ScrollHandle::default()).read(cx).clone());
+                let body = div()
                         .id("preview-text")
                         .w_full()
                         .max_h(px(if text_only { 640. } else { 360. }))
                         .overflow_y_scroll()
+                        .when_some(down.as_ref(), |d, s| d.track_scroll(s))
                         .p_2()
                         .rounded(theme::RADIUS_SM)
                         .bg(p.tile_bg)
@@ -1813,11 +1968,14 @@ impl Preview {
                         .text_xs()
                         .map(|d| match text {
                             PreviewText::Markdown(doc) => doc.in_pane(d, window),
+                            PreviewText::Office(t) => d.child(office_text("pv-md-office", t, is_sheet(&e), &p, window, cx)),
                             PreviewText::Plain(t) if is_table(&e) => d.p_0().child(table_preview("pv-table", t, &e.ext, &p)),
                             PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
                                 .child(code_text(t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
-                        }),
-                );
+                        });
+                col = col.when(read_by_us, |c| c.child(downloaded_note(&p))).child(div().relative().w_full().child(body).when_some(down, |d, s| {
+                    d.child(Scrollbar::vertical("preview-text-bar", &s, ScrollbarMode::Always))
+                }));
             }
         }
         if let Some((xp, x)) = &self.extra {
@@ -2142,6 +2300,28 @@ mod tests {
         assert!(!small.contains('('), "{small}");
         let big = super::size_and_bytes(2_516_582);
         assert!(big.contains('(') && big.contains(&super::group(2_516_582)), "{big}");
+    }
+
+    /// An Office file's Markdown comes apart into its prose and its tables, with the cells as they were written (a bar or a star
+    /// in a cell is escaped by `docs::cell`, and comes back without the backslash).
+    #[test]
+    fn an_office_text_comes_apart_into_prose_and_tables() {
+        use super::{OfficeBlock, office_blocks};
+        let md = "## Blad1\n\n| Product | Q1 \\| Q2 | Note |\n| --- | --- | --- |\n| Pens | 12 | \\*new\\* |\n| Paper |  | |\n\nAfter the table.\n";
+        assert_eq!(
+            office_blocks(md),
+            vec![
+                OfficeBlock::Text("## Blad1\n\n".into()),
+                OfficeBlock::Table(vec![
+                    vec!["Product".into(), "Q1 | Q2".into(), "Note".into()],
+                    vec!["Pens".into(), "12".into(), "*new*".into()],
+                    vec!["Paper".into(), "".into(), "".into()],
+                ]),
+                OfficeBlock::Text("\nAfter the table.\n".into()),
+            ]
+        );
+        // a line that starts with a bar but has no rule under it stays prose
+        assert_eq!(office_blocks("| not a table\nnext"), vec![OfficeBlock::Text("| not a table\nnext\n".into())]);
     }
 
     use super::{item_property_rows, left_at};
