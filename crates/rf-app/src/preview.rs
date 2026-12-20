@@ -71,7 +71,12 @@ pub struct Preview {
     /// A Word, Excel or PowerPoint target and whether Windows marked it as downloaded from the internet (`None` while that is read
     /// off the UI thread). Office's preview handlers refuse such a file, so it is not handed to them and its text, read by
     /// `rf_win::docs`, is shown in their place (see `rf_win::preview_host::from_the_internet`).
+    /// With the "Office files read by rustyfiles" setting (`preview_office_reader`) a chosen kind is read here, marked or not: then
+    /// `Some(true)` means "read here" and `downloaded` tells the two apart, for the line over the text.
     internet: Option<(PathBuf, Option<bool>)>,
+    /// The Office file of `internet` that Windows marked as downloaded from the internet (the line over its text says why Office's
+    /// preview is not shown; a file read here because of the setting has no such line).
+    downloaded: Option<PathBuf>,
     _internet_task: Option<Task<()>>,
     /// Extension → Windows preview-handler lookup result (`None` while looked up off the UI thread).
     handlers: std::collections::HashMap<String, Option<rf_win::preview_host::HandlerLookup>>,
@@ -614,6 +619,7 @@ impl Preview {
             images,
             _task: None,
             internet: None,
+            downloaded: None,
             _internet_task: None,
             handlers: Default::default(),
             scroll: ScrollHandle::new(),
@@ -1267,6 +1273,11 @@ impl Preview {
         self.internet.as_ref().is_some_and(|(ip, marked)| ip == path && *marked == Some(true))
     }
 
+    /// Whether the line "downloaded from the internet" goes over `path`'s text: it was read here because Office refuses it.
+    fn shows_downloaded_note(&self, path: &Path) -> bool {
+        self.read_by_us(path) && self.downloaded.as_deref() == Some(path)
+    }
+
     /// Whether `path` should go to a Windows preview handler (Office, PDF, video, fonts…):
     /// everything we don't preview ourselves, when a handler is registered.
     fn wants_handler(&mut self, path: &Path, e: &Entry, cx: &mut Context<Self>) -> bool {
@@ -1437,7 +1448,14 @@ impl Preview {
         let in_archive = self.target.as_ref().is_some_and(|(path, _)| path.ancestors().skip(1).any(|a| a.as_os_str().len() > 3 && crate::archive_view::is_browsable(a)));
         self.in_archive = in_archive;
         self.internet = None;
+        self.downloaded = None;
         self._internet_task = None;
+        let reader = cx.global::<crate::settings::Settings>().preview_office_reader;
+        let always = self.target.as_ref().is_some_and(|(_, e)| match reader {
+            crate::settings::OfficeReader::Downloaded => false,
+            crate::settings::OfficeReader::Sheets => is_sheet(e),
+            crate::settings::OfficeReader::All => true,
+        });
         if let Some((path, e)) = &self.target
             && is_office_doc(e)
             && !e.is_dir()
@@ -1445,12 +1463,14 @@ impl Preview {
             && !in_archive
             && e.size > 0
         {
-            // Downloaded from the internet? Then read it here (Office's handler would refuse it, see `internet`).
+            // Downloaded from the internet? Then read it here (Office's handler would refuse it, see `internet`); with the setting,
+            // every Office file is.
             self.internet = Some((path.clone(), None));
             let (p, ext) = (path.clone(), e.ext.to_string());
             let work = cx.background_spawn(async move {
-                if !rf_win::preview_host::from_the_internet(&p) {
-                    return (false, None);
+                let downloaded = rf_win::preview_host::from_the_internet(&p);
+                if !downloaded && !always {
+                    return (false, false, None);
                 }
                 let mut head = [0u8; 8];
                 let n = std::fs::File::open(&p).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
@@ -1461,14 +1481,16 @@ impl Preview {
                         rf_win::docs::Doc::Html(html) => crate::look::viewers::markdown::html_page_as_text(&html),
                     })
                     .map(|md| PreviewText::Office(md.into()));
-                (true, md)
+                (true, downloaded, md)
             });
             let p = path.clone();
             self._internet_task = Some(cx.spawn(async move |this, cx| {
-                let (marked, md) = work.await;
+                let (read, downloaded, md) = work.await;
                 let _ = this.update(cx, |v, cx| {
                     if v.internet.as_ref().is_some_and(|(ip, _)| *ip == p) {
-                        v.internet = Some((p.clone(), Some(marked)));
+                        // a file read only because of the setting, that could not be read, still gets Office's preview
+                        v.internet = Some((p.clone(), Some(read && (downloaded || md.is_some()))));
+                        v.downloaded = downloaded.then(|| p.clone());
                         if let Some(md) = md {
                             v.text = Some((p, md));
                         }
@@ -2095,7 +2117,7 @@ impl Preview {
                             PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
                                 .child(code_text(t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
                         });
-                col = col.when(read_by_us, |c| c.child(downloaded_note(&p)));
+                col = col.when(self.shows_downloaded_note(&path), |c| c.child(downloaded_note(&p)));
                 col = if let (true, PreviewText::Office(text)) = (sheet, text) {
                     // a workbook's sheet scrolls in a box of its own (`sheet_view`), of a fixed height: inside the text box, which
                     // scrolls itself, it grew to the whole sheet and the pane moved with it

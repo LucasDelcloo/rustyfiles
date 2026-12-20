@@ -162,7 +162,6 @@ impl Preview {
 
         // ---- a text / archive / shortcut block after the properties
         let block: Option<AnyElement> = if let Some(text) = text {
-            let read_by_us = self.read_by_us(&path);
             Some(
                 div()
                     .id("preview-text")
@@ -177,7 +176,7 @@ impl Preview {
                     .border_1()
                     .border_color(p.border)
                     .text_xs()
-                    .when(read_by_us, |d| d.child(div().pb_1().child(downloaded_note(&p))))
+                    .when(self.shows_downloaded_note(&path), |d| d.child(div().pb_1().child(downloaded_note(&p))))
                     .map(|d| match text {
                         PreviewText::Markdown(doc) => doc.in_pane(d, window),
                         PreviewText::Office(t) => d.child(office_text("pv-md-office", &t, is_sheet(&e), &p, window, cx)),
