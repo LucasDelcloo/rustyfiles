@@ -28,7 +28,7 @@ pub(super) enum Shown {
     /// The Markdown of a Word, Excel or PowerPoint file: drawn as the preview pane draws it (`office_view`), with its tables as
     /// grids, a workbook's sheets as tabs, a find box and the zoom. As a page here it was light text on black with the tables as
     /// text, unlike the pane (the user: "the old black unstructured version").
-    Office { md: String, sheet: bool },
+    Office { md: SharedString, sheet: bool },
 }
 
 impl From<Markdown> for Shown {
@@ -115,7 +115,7 @@ impl Viewer for DocumentViewer {
                 Doc::Html(html) => super::markdown::html_page_as_text(&html),
             };
             Ok(match office {
-                Some(sheet) => Shown::Office { md: source, sheet },
+                Some(sheet) => Shown::Office { md: source.into(), sheet },
                 None => Shown::Page(Markdown::parse(&source, super::markdown::open_link)),
             })
         }));

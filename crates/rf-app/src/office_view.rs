@@ -31,15 +31,17 @@ const ZOOM_TURN_PX: f32 = 40.0;
 const PINCH_STEP: f32 = 0.12;
 /// More matches than this are not marked (a single letter in a big sheet): the count says so.
 const MAX_HITS: usize = 2000;
+/// A longer Office text than this is taken apart off the interface thread.
+const OFF_THREAD: usize = 256 << 10;
 
 /// The text of one Office file, drawn by an `OfficeView` kept under `id` (one per place it is shown), at `base_px` for 100 %.
-pub fn office_view(id: &'static str, text: &str, sheet: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> AnyElement {
+pub fn office_view(id: &'static str, text: &SharedString, sheet: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> AnyElement {
     office_view_entity(id, text, sheet, p, base_px, window, cx).into_any_element()
 }
 
 /// [`office_view`] as the view itself, for a window that has to know whether its find box has the keyboard
 /// ([`OfficeView::has_keys`]).
-pub(crate) fn office_view_entity(id: &'static str, text: &str, sheet: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> Entity<OfficeView> {
+pub(crate) fn office_view_entity(id: &'static str, text: &SharedString, sheet: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> Entity<OfficeView> {
     let view = window.use_keyed_state(id, cx, |window, cx| OfficeView::new(id, window, cx));
     view.update(cx, |v, cx| v.set(text, sheet, *p, base_px, cx));
     view
@@ -130,7 +132,8 @@ struct Hit {
 
 pub struct OfficeView {
     id: &'static str,
-    text: String,
+    /// The Markdown drawn (the same text, not merely equal: it is compared at every frame, and a workbook's can be megabytes).
+    text: SharedString,
     sheet: bool,
     /// A CSV file's text (the same text, not merely equal: it is compared at every frame) and its extension; `text` is then empty.
     csv: Option<(SharedString, String)>,
@@ -182,7 +185,7 @@ impl OfficeView {
         });
         OfficeView {
             id,
-            text: String::new(),
+            text: SharedString::default(),
             sheet: false,
             csv: None,
             parse: None,
@@ -209,28 +212,62 @@ impl OfficeView {
 
     /// The text and look to draw; a new text opens on its first sheet, at the top, its matches found again. The zoom stays, as one
     /// goes from file to file.
-    fn set(&mut self, text: &str, sheet: bool, p: Palette, base: f32, cx: &mut Context<Self>) {
+    /// A workbook's text is read whole now (16 MB, it was 500 rows a sheet): it is compared by where it is, not letter by letter, and a
+    /// long one is taken apart off the interface thread, as a CSV file's.
+    fn set(&mut self, text: &SharedString, sheet: bool, p: Palette, base: f32, cx: &mut Context<Self>) {
         let look = self.sheet != sheet || self.base != base || self.p.content_bg != p.content_bg || self.p.text != p.text || self.p.accent != p.accent;
         self.p = p;
         self.base = base;
-        if self.text == text && self.csv.is_none() && !look {
+        let same = self.csv.is_none() && self.sheet == sheet && self.text.len() == text.len() && self.text.as_str().as_ptr() == text.as_str().as_ptr();
+        if same && !look {
             return;
         }
-        if self.text != text || self.sheet != sheet || self.csv.is_some() {
-            self.text = text.to_string();
+        if !same {
+            self.text = text.clone();
             self.sheet = sheet;
             self.csv = None;
             self.parse = None;
-            self.sheets = if sheet { office_sheets(text) } else { Vec::new() };
-            self.sheet_cols = self.sheets.iter().map(|s| col_chars(&s.rows)).collect();
-            self.pieces = if sheet { Vec::new() } else { office_pieces(text) };
-            self.table_scrolls = self.pieces.iter().map(|_| ScrollHandle::default()).collect();
             self.chosen = 0;
             self.scroll.set_offset(point(px(0.), px(0.)));
-            self.search();
             self.at = 0;
+            let parse = move |t: &str| {
+                let sheets = if sheet { office_sheets(t) } else { Vec::new() };
+                let cols: Vec<_> = sheets.iter().map(|s| col_chars(&s.rows)).collect();
+                let pieces = if sheet { Vec::new() } else { office_pieces(t) };
+                (sheets, cols, pieces)
+            };
+            // (a short text at once: a file read in a moment would otherwise show an empty page for a frame)
+            if text.len() <= OFF_THREAD {
+                let parts = parse(text);
+                self.show(parts);
+            } else {
+                self.sheets.clear();
+                self.sheet_cols.clear();
+                self.pieces.clear();
+                self.table_scrolls.clear();
+                self.hits.clear();
+                let t = text.clone();
+                let split = cx.background_spawn(async move { parse(&t) });
+                self.parse = Some(cx.spawn(async move |this, cx| {
+                    let parts = split.await;
+                    let _ = this.update(cx, |v, cx| {
+                        v.show(parts);
+                        cx.notify();
+                    });
+                }));
+            }
         }
         cx.notify();
+    }
+
+    /// What [`OfficeView::set`] took apart, shown, and searched for what the find box holds.
+    fn show(&mut self, (sheets, cols, pieces): (Vec<OfficeSheet>, Vec<Vec<usize>>, Vec<Piece>)) {
+        self.sheets = sheets;
+        self.sheet_cols = cols;
+        self.table_scrolls = pieces.iter().map(|_| ScrollHandle::default()).collect();
+        self.pieces = pieces;
+        self.search();
+        self.at = 0;
     }
 
     /// A CSV file's text to draw as one sheet (see [`csv_view`]). Its cells are split off the interface thread; the sheet is empty
@@ -245,7 +282,7 @@ impl OfficeView {
             return;
         }
         if !same {
-            self.text.clear();
+            self.text = SharedString::default();
             self.sheet = true;
             self.csv = Some((text.clone(), ext.to_string()));
             self.sheets.clear();
