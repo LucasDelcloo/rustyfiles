@@ -162,7 +162,8 @@ impl Preview {
 
         // ---- a text / archive / shortcut block after the properties
         let block: Option<AnyElement> = if let Some(text) = text {
-            let office = matches!(text, PreviewText::Office(_));
+            // (a CSV file is drawn as an Excel sheet read here: it showed its raw lines in this pane)
+            let office = text.in_office_view(&e).is_some();
             let paper = office.then(|| Self::office_palette(&p, cx)).flatten();
             Some(
                 div()
@@ -183,11 +184,11 @@ impl Preview {
                     .when(self.shows_downloaded_note(&path), |d| d.child(div().pb_1().child(downloaded_note(paper.as_ref().unwrap_or(&p)))))
                     .map(|d| match text {
                         PreviewText::Markdown(doc) => doc.in_pane(d, window),
-                        PreviewText::Office(t) => d.child(div().flex_1().min_h_0().child(
-                            crate::office_view::office_view("pv-wide-office", &t, is_sheet(&e), paper.as_ref().unwrap_or(&p), 12.0, window, cx),
-                        )),
-                        PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
+                        PreviewText::Plain(t) if !office => d.font_family("Cascadia Mono").text_color(p.text_secondary)
                             .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
+                        PreviewText::Plain(t) | PreviewText::Office(t) => d.child(div().flex_1().min_h_0().child(
+                            table_or_office("pv-wide-office", &t, &e, paper.as_ref().unwrap_or(&p), 12.0, window, cx),
+                        )),
                     })
                     .into_any_element(),
             )

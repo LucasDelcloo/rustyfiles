@@ -55,6 +55,17 @@ enum PreviewText {
     Office(SharedString),
 }
 
+impl PreviewText {
+    /// The text of an Office file read here, or of a CSV file, which is drawn as an Excel sheet: `table_or_office` draws both.
+    fn in_office_view(&self, e: &Entry) -> Option<&SharedString> {
+        match self {
+            Self::Office(t) => Some(t),
+            Self::Plain(t) if is_table(e) => Some(t),
+            _ => None,
+        }
+    }
+}
+
 pub struct Preview {
     target: Option<(PathBuf, Entry)>,
     text: Option<(PathBuf, PreviewText)>,
@@ -268,41 +279,17 @@ fn is_table(e: &Entry) -> bool {
     matches!(&*e.ext, "csv" | "tsv" | "tab" | "psv")
 }
 
-/// The head of a CSV / TSV as a small table: the first row as the header, long cells cut, the columns as wide as their text (to a
-/// limit), the whole sideways-scrollable. DirectLook's own parser and separator guess (comma, semicolon, tab, bar).
-fn table_preview(id: &'static str, text: &str, ext: &str, p: &Palette) -> AnyElement {
-    use crate::look::viewers::csv::{detect, parse};
-    const ROWS: usize = 60;
-    const COLS: usize = 12;
-    const CELL_CHARS: usize = 24;
-    let text = text.trim_start_matches('\u{feff}');
-    let sep = if ext == "tsv" || ext == "tab" { '\t' } else { detect(text) };
-    let (rows, _) = parse(text, sep, ROWS);
-    let cut = |s: &str| -> String {
-        let s = s.trim();
-        if s.chars().count() > CELL_CHARS { format!("{}…", s.chars().take(CELL_CHARS - 1).collect::<String>()) } else { s.to_string() }
-    };
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0).min(COLS);
-    let widths: Vec<f32> = (0..cols)
-        .map(|c| {
-            let chars = rows.iter().filter_map(|r| r.get(c)).map(|f| cut(f).chars().count()).max().unwrap_or(1).max(2);
-            chars as f32 * 7.0 + 16.0
-        })
-        .collect();
-    let mut table = v_flex();
-    for (ri, row) in rows.iter().enumerate() {
-        let head = ri == 0;
-        let mut line = h_flex()
-            .when(head, |d| d.border_b_1().border_color(p.border).font_weight(FontWeight::SEMIBOLD).text_color(p.text))
-            .when(!head, |d| d.text_color(p.text_secondary))
-            .when(!head && ri % 2 == 0, |d| d.bg(p.hover));
-        for (c, w) in widths.iter().enumerate() {
-            let cell = row.get(c).map(|f| cut(f)).unwrap_or_default();
-            line = line.child(div().w(px(*w)).flex_shrink_0().px(px(8.)).py(px(3.)).whitespace_nowrap().overflow_hidden().child(cell));
-        }
-        table = table.child(line);
+/// The text of `e` drawn by `office_view`: a CSV / TSV file as one Excel sheet, else an Office file read by rustyfiles. A CSV file
+/// had a small table of its own, 60 rows of 12 columns with long cells cut, that could not be searched, selected or zoomed; and the
+/// pane read only its first 400 lines, as of any text (the user: "why put a limit on it at all?"), where now it reads as much as
+/// DirectLook does (`csv::read_text`).
+fn table_or_office(id: &'static str, text: &SharedString, e: &Entry, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> AnyElement {
+    if is_table(e) {
+        let cut = e.size > crate::look::viewers::csv::READ_MAX as u64;
+        crate::office_view::csv_view(id, text, &e.ext, cut, p, base_px, window, cx)
+    } else {
+        crate::office_view::office_view(id, text, is_sheet(e), p, base_px, window, cx)
     }
-    div().id(id).w_full().overflow_x_scroll().child(table).into_any_element()
 }
 
 /// Whether the preview asks the cache for `e`'s own picture: a content thumbnail, or the icon a program, a shortcut or a `.url` draws
@@ -482,7 +469,7 @@ impl Preview {
                 .into_any_element()
         } else if let Some(text) = text {
             self.hide_host();
-            let office = matches!(text, PreviewText::Office(_));
+            let office = text.in_office_view(&e).is_some();
             let paper = office.then(|| Self::office_palette(&p, cx)).flatten();
             div()
                 .id("ql-text")
@@ -497,10 +484,9 @@ impl Preview {
                 .text_sm()
                 .map(|d| match text {
                     PreviewText::Markdown(doc) => doc.in_pane(d, window),
-                    PreviewText::Office(t) => d.child(crate::office_view::office_view("ql-office", &t, is_sheet(&e), paper.as_ref().unwrap_or(&p), 14.0, window, cx)),
-                    PreviewText::Plain(t) if is_table(&e) => d.child(table_preview("ql-table", &t, &e.ext, &p)),
-                    PreviewText::Plain(t) => d.font_family("Cascadia Mono")
+                    PreviewText::Plain(t) if !office => d.font_family("Cascadia Mono")
                         .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
+                    PreviewText::Plain(t) | PreviewText::Office(t) => d.child(table_or_office("ql-office", &t, &e, paper.as_ref().unwrap_or(&p), 14.0, window, cx)),
                 })
                 .into_any_element()
         } else {
@@ -1371,9 +1357,14 @@ impl Preview {
                 let path = path.clone();
                 let p2 = path.clone();
                 let md = is_markdown(e);
+                let table = is_table(e);
                 let read = cx.background_spawn(async move {
                     // inside an archive: the extracted copy (small members only)
                     let real = if p2.exists() { Some(p2.clone()) } else { crate::archive_view::real_copy(&p2) };
+                    // a CSV file whole, not its first 400 lines: it is drawn as a sheet, only the rows in view built (`table_or_office`)
+                    if table {
+                        return real.and_then(|r| crate::look::viewers::csv::read_text(&r).ok()).map(|(t, _)| (PreviewText::Plain(t.into()), None));
+                    }
                     // (Markdown without HTML blocks: they close the app, see `html_blocks_as_text`; GitHub's alerts as titled quotes,
                     // as DirectLook shows them, Discord 2026-12-09)
                     real.and_then(|r| read_text_head(&r)).map(|t| {
@@ -1848,11 +1839,11 @@ impl Preview {
 
         if let Some((tp, text)) = &self.text {
             if *tp == path {
-                if let PreviewText::Office(text) = text {
+                if let Some(text) = text.in_office_view(&e) {
                     // an Office file read here (a workbook can be 16 sheets of 500 rows) is drawn by `office_view`, which scrolls,
                     // finds and zooms by itself, in a box as tall as the pane has room for: the file's details stay in sight under
                     // it and the pane does not scroll as well (the user: "no double scrolling, and always the file info under it");
-                    // its floor is for a short window, where the pane scrolls after all
+                    // its floor is for a short window, where the pane scrolls after all. A CSV file is drawn there as an Excel sheet.
                     let paper = Self::office_palette(&p, cx);
                     col = col.when(self.shows_downloaded_note(&path), |c| c.child(downloaded_note(&p))).child(
                         div()
@@ -1866,7 +1857,7 @@ impl Preview {
                             .border_1()
                             .border_color(p.border)
                             .when_some(paper.as_ref(), |d, lp| d.bg(lp.content_bg).border_color(lp.border).text_color(lp.text))
-                            .child(crate::office_view::office_view("pv-office", text, is_sheet(&e), paper.as_ref().unwrap_or(&p), 12.0, window, cx)),
+                            .child(table_or_office("pv-office", text, &e, paper.as_ref().unwrap_or(&p), 12.0, window, cx)),
                     );
                 } else {
                     col = col.child(
@@ -1884,9 +1875,7 @@ impl Preview {
                             .text_xs()
                             .map(|d| match text {
                                 PreviewText::Markdown(doc) => doc.in_pane(d, window),
-                                PreviewText::Office(_) => d,
-                                PreviewText::Plain(t) if is_table(&e) => d.p_0().child(table_preview("pv-table", t, &e.ext, &p)),
-                                PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
+                                PreviewText::Plain(t) | PreviewText::Office(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
                                     .child(code_text(t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
                             }),
                     );

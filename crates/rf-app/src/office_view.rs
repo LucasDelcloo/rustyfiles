@@ -23,6 +23,8 @@ use crate::theme::{self, Palette};
 /// The zoom steps, as a browser has them.
 const ZOOMS: [f32; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 const ZOOM_100: usize = 5;
+/// The room left and right of a cell's text, together.
+const CELL_PAD: f32 = 20.0;
 /// How far Ctrl and the wheel must turn for one zoom step: a mouse's notch is about this much.
 const ZOOM_TURN_PX: f32 = 40.0;
 /// How far two fingers must spread (12 %) for one zoom step, as the file list's pinch (`folder_view`).
@@ -41,6 +43,41 @@ pub(crate) fn office_view_entity(id: &'static str, text: &str, sheet: bool, p: &
     let view = window.use_keyed_state(id, cx, |window, cx| OfficeView::new(id, window, cx));
     view.update(cx, |v, cx| v.set(text, sheet, *p, base_px, cx));
     view
+}
+
+/// A CSV or TSV file (its extension `ext`) drawn as one sheet of a workbook: the same grid, find box, selection and zoom as an Excel
+/// file. It had a small table of its own that could not be searched, selected or zoomed (the user: "does this cover CSVs too?").
+/// `cut`: the text is only the start of the file. Its separator is guessed and its cells are split off the interface thread: a file
+/// of many megabytes takes a moment.
+#[allow(clippy::too_many_arguments)]
+pub fn csv_view(id: &'static str, text: &SharedString, ext: &str, cut: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> AnyElement {
+    csv_view_entity(id, text, ext, cut, p, base_px, window, cx).into_any_element()
+}
+
+/// [`csv_view`] as the view itself (see [`office_view_entity`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn csv_view_entity(id: &'static str, text: &SharedString, ext: &str, cut: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> Entity<OfficeView> {
+    let view = window.use_keyed_state(id, cx, |window, cx| OfficeView::new(id, window, cx));
+    view.update(cx, |v, cx| v.set_csv(text, ext, cut, *p, base_px, cx));
+    view
+}
+
+/// The most rows of a CSV file drawn: Excel's own limit. Only the rows in view are built; what bounds a file is how much of it is
+/// read (`csv::READ_MAX`).
+const CSV_ROWS: usize = 1_048_576;
+/// The most columns, Excel's own limit too. Only the ones in view are built ([`cols_in_view`]).
+const CSV_COLS: usize = 16_384;
+/// A sheet of no more columns than this has them all drawn, so that text selected over whole rows is copied whole; of a wider one
+/// only those in view are.
+const WHOLE_COLS: usize = 64;
+
+/// A CSV file as a sheet: the first row its head, `cut` when the text is only the start of the file or has more than [`CSV_ROWS`]
+/// rows or [`CSV_COLS`] columns. A field in quotes may hold a line break; a sheet's row is one line high, so it shows as a space.
+pub(crate) fn csv_sheet(text: &str, sep: char, cut: bool) -> OfficeSheet {
+    let (rows, more, wide) = crate::look::viewers::csv::parse(text.trim_start_matches('\u{feff}'), sep, CSV_ROWS, CSV_COLS);
+    let one_line = |f: String| if f.contains(['\n', '\r']) { f.replace("\r\n", " ").replace(['\n', '\r'], " ") } else { f };
+    let rows = rows.into_iter().map(|r| r.into_iter().map(one_line).collect()).collect();
+    OfficeSheet { name: String::new(), rows, cut: cut || more > 0 || wide }
 }
 
 /// One sheet of a workbook read by rustyfiles: its name (from the `## name` heading `rf_win::docs` writes over it), its rows, and
@@ -95,6 +132,10 @@ pub struct OfficeView {
     id: &'static str,
     text: String,
     sheet: bool,
+    /// A CSV file's text (the same text, not merely equal: it is compared at every frame) and its extension; `text` is then empty.
+    csv: Option<(SharedString, String)>,
+    /// The CSV file's text being split into cells.
+    parse: Option<Task<()>>,
     p: Palette,
     base: f32,
     sheets: Vec<OfficeSheet>,
@@ -143,6 +184,8 @@ impl OfficeView {
             id,
             text: String::new(),
             sheet: false,
+            csv: None,
+            parse: None,
             p: Palette::dark(),
             base: 12.0,
             sheets: Vec::new(),
@@ -170,12 +213,14 @@ impl OfficeView {
         let look = self.sheet != sheet || self.base != base || self.p.content_bg != p.content_bg || self.p.text != p.text || self.p.accent != p.accent;
         self.p = p;
         self.base = base;
-        if self.text == text && !look {
+        if self.text == text && self.csv.is_none() && !look {
             return;
         }
-        if self.text != text || self.sheet != sheet {
+        if self.text != text || self.sheet != sheet || self.csv.is_some() {
             self.text = text.to_string();
             self.sheet = sheet;
+            self.csv = None;
+            self.parse = None;
             self.sheets = if sheet { office_sheets(text) } else { Vec::new() };
             self.sheet_cols = self.sheets.iter().map(|s| col_chars(&s.rows)).collect();
             self.pieces = if sheet { Vec::new() } else { office_pieces(text) };
@@ -184,6 +229,51 @@ impl OfficeView {
             self.scroll.set_offset(point(px(0.), px(0.)));
             self.search();
             self.at = 0;
+        }
+        cx.notify();
+    }
+
+    /// A CSV file's text to draw as one sheet (see [`csv_view`]). Its cells are split off the interface thread; the sheet is empty
+    /// until they are.
+    fn set_csv(&mut self, text: &SharedString, ext: &str, cut: bool, p: Palette, base: f32, cx: &mut Context<Self>) {
+        let look = !self.sheet || self.base != base || self.p.content_bg != p.content_bg || self.p.text != p.text || self.p.accent != p.accent;
+        self.p = p;
+        self.base = base;
+        // (the very same text: comparing megabytes at every frame would cost more than drawing the rows in view)
+        let same = self.csv.as_ref().is_some_and(|(t, x)| x == ext && t.len() == text.len() && t.as_str().as_ptr() == text.as_str().as_ptr());
+        if same && !look {
+            return;
+        }
+        if !same {
+            self.text.clear();
+            self.sheet = true;
+            self.csv = Some((text.clone(), ext.to_string()));
+            self.sheets.clear();
+            self.sheet_cols.clear();
+            self.pieces.clear();
+            self.table_scrolls.clear();
+            self.chosen = 0;
+            self.scroll.set_offset(point(px(0.), px(0.)));
+            self.hits.clear();
+            self.at = 0;
+            let (t, ext) = (text.clone(), ext.to_string());
+            let split = cx.background_spawn(async move {
+                let t = t.trim_start_matches('\u{feff}');
+                let sep = crate::look::viewers::csv::separator(t, &ext);
+                let sheet = csv_sheet(t, sep, cut);
+                let cols = col_chars(&sheet.rows);
+                (sheet, cols)
+            });
+            self.parse = Some(cx.spawn(async move |this, cx| {
+                let (sheet, cols) = split.await;
+                let _ = this.update(cx, |v, cx| {
+                    v.sheets = vec![sheet];
+                    v.sheet_cols = vec![cols];
+                    v.search();
+                    v.at = 0;
+                    cx.notify();
+                });
+            }));
         }
         cx.notify();
     }
@@ -202,8 +292,13 @@ impl OfficeView {
             }
         };
         let mut hits = Vec::new();
-        for (s, sheet) in self.sheets.iter().enumerate() {
+        // (it stops at the most matches marked: a single letter in a CSV file of a million rows was searched to its end at every
+        // letter typed)
+        'sheets: for (s, sheet) in self.sheets.iter().enumerate() {
             for (r, row) in sheet.rows.iter().enumerate() {
+                if hits.len() >= MAX_HITS {
+                    break 'sheets;
+                }
                 for (c, cell) in row.iter().enumerate() {
                     add(&mut hits, s, 0, r, c, cell);
                 }
@@ -250,6 +345,16 @@ impl OfficeView {
                 if top < y || top + h > y + view {
                     off.y = px(-(top - (view - h) / 2.0).max(0.0));
                     self.scroll.set_offset(off);
+                }
+                // and so is its column, in a sheet too wide to have them all drawn
+                if let Some(chars) = self.sheet_cols.get(hit.sheet) {
+                    let widths = self.col_widths(chars);
+                    let view = f32::from(self.scroll.bounds().size.width);
+                    if !cols_in_view(&widths, -f32::from(off.x), view).contains(&hit.col) {
+                        let left = widths.iter().take(hit.col).sum::<f32>();
+                        off.x = px(-(left - view / 3.0).max(0.0));
+                        self.scroll.set_offset(off);
+                    }
                 }
             }
         }
@@ -312,39 +417,34 @@ impl OfficeView {
         el.into_any_element()
     }
 
-    /// A table: a head row on the accent's tint, the rows striped, lines between the columns as in a sheet. Each column is as wide
-    /// as its longest cell (a Word column at most `WORD_COL` wide, its text wrapping inside). `n` numbers its cells in reading order.
-    /// `shown` (a sheet) draws only those rows, with empty room for the others above and below.
-    #[allow(clippy::too_many_arguments)]
-    fn grid(&self, rows: &[Vec<String>], chars: Option<&[usize]>, shown: Option<Range<usize>>, sheet_ix: usize, piece: usize, n: &mut usize, marks: &HashMap<(usize, usize, usize, usize), Vec<(Range<usize>, bool)>>, inner: Option<&ScrollHandle>) -> Div {
+    /// The width of each column at the current zoom: its longest cell's, a Word column at most `WORD_COL` (its text wraps inside).
+    fn col_widths(&self, chars: &[usize]) -> Vec<f32> {
         const CHAR_PX: f32 = 8.0;
-        const PAD_PX: f32 = 20.0;
         const SHEET_COL: f32 = 320.0;
         const WORD_COL: f32 = 260.0;
+        let most = if self.sheet { SHEET_COL } else { WORD_COL };
+        chars.iter().map(|c| ((*c).max(4) as f32 * CHAR_PX + CELL_PAD).min(most) * ZOOMS[self.zoom]).collect()
+    }
+
+    /// A table: a head row on the accent's tint, the rows striped, lines between the columns as in a sheet. `n` numbers its cells in
+    /// reading order. `shown` (a sheet) draws only those rows and columns, with empty room for the others.
+    #[allow(clippy::too_many_arguments)]
+    fn grid(&self, rows: &[Vec<String>], widths: &[f32], shown: Option<(Range<usize>, Range<usize>)>, sheet_ix: usize, piece: usize, n: &mut usize, marks: &HashMap<(usize, usize, usize, usize), Vec<(Range<usize>, bool)>>, inner: Option<&ScrollHandle>) -> Div {
         let (p, z, sheet) = (&self.p, ZOOMS[self.zoom], self.sheet);
-        let counted;
-        let chars = match chars {
-            Some(c) => c,
-            None => {
-                counted = col_chars(rows);
-                &counted
-            }
-        };
-        let cols = chars.len();
-        let widths: Vec<f32> =
-            chars.iter().map(|c| ((*c).max(4) as f32 * CHAR_PX + PAD_PX).min(if sheet { SHEET_COL } else { WORD_COL }) * z).collect();
         let head_bg = p.accent.opacity(if p.dark { 0.22 } else { 0.14 });
         // as wide as its columns (and the frame's two border pixels): a grid that took the pane's width let its rows run over the
         // edge unseen by the scroll area around it, which then had nothing to scroll and showed no bar
         let total = widths.iter().sum::<f32>() + 2.0;
         let mut grid = v_flex().flex_none().w(px(total)).border_1().border_color(p.border).rounded(theme::RADIUS_SM).overflow_hidden();
-        let shown = shown.unwrap_or(0..rows.len());
+        let (shown, across) = shown.unwrap_or((0..rows.len(), 0..widths.len()));
+        let before = widths[..across.start].iter().sum::<f32>();
         let row_h = self.sheet_row_h();
         if shown.start > 0 {
             grid = grid.child(div().flex_none().h(px(shown.start as f32 * row_h)));
         }
-        // numbered in reading order whichever rows are drawn, so a cell keeps its element (and its selection) as rows come and go
-        *n += shown.start * cols;
+        // numbered in reading order whichever cells are drawn, so a cell keeps its element (and its selection) as rows come and go
+        let base = *n;
+        *n += rows.len() * widths.len();
         for (ri, row) in rows.iter().enumerate().take(shown.end).skip(shown.start) {
             let head = ri == 0;
             let mut line = h_flex()
@@ -352,20 +452,20 @@ impl OfficeView {
                 .when(sheet, |d| d.flex_none().h(px(row_h)).overflow_hidden())
                 .when(head, |d| d.bg(head_bg).font_weight(FontWeight::SEMIBOLD))
                 .when(!head && ri % 2 == 0, |d| d.bg(p.hover))
-                .when(ri > 0, |d| d.border_t_1().border_color(p.divider));
-            for (c, w) in widths.iter().enumerate() {
+                .when(ri > 0, |d| d.border_t_1().border_color(p.divider))
+                .when(before > 0.0, |d| d.child(div().flex_none().w(px(before))));
+            for c in across.clone() {
                 let text = row.get(c).map(String::as_str).unwrap_or("");
-                *n += 1;
                 line = line.child(
                     div()
-                        .w(px(*w))
+                        .w(px(widths[c]))
                         .flex_none()
-                        .px(px(PAD_PX / 2.0 * z))
+                        .px(px(CELL_PAD / 2.0 * z))
                         .py(px(4. * z))
                         .text_color(p.text)
                         .when(c > 0, |d| d.border_l_1().border_color(p.divider))
                         .when(sheet, |d| d.whitespace_nowrap().overflow_hidden())
-                        .child(self.text_el(*n, text, &[], marks.get(&(sheet_ix, piece, ri, c)), inner, if c > 0 { "\t" } else { "\n" })),
+                        .child(self.text_el(base + ri * widths.len() + c + 1, text, &[], marks.get(&(sheet_ix, piece, ri, c)), inner, if c > 0 { "\t" } else { "\n" })),
                 );
             }
             grid = grid.child(line);
@@ -500,8 +600,10 @@ impl OfficeView {
                     let view = if view > 0.0 { view } else { 1200.0 };
                     let first = ((y / h) as usize).saturating_sub(8).min(s.rows.len());
                     let last = (((y + view) / h).ceil() as usize + 8).min(s.rows.len());
-                    let chars = self.sheet_cols.get(self.chosen).map(Vec::as_slice);
-                    d.child(self.grid(&s.rows, chars, Some(first..last), self.chosen, 0, &mut n, &marks, None))
+                    let widths = self.sheet_cols.get(self.chosen).map(|c| self.col_widths(c)).unwrap_or_default();
+                    let view = f32::from(self.scroll.bounds().size.width);
+                    let across = cols_in_view(&widths, -f32::from(self.scroll.offset().x), if view > 0.0 { view } else { 1200.0 });
+                    d.child(self.grid(&s.rows, &widths, Some((first..last, across)), self.chosen, 0, &mut n, &marks, None))
                 });
             // both ways at once, so a touchpad moves the sheet diagonally (the user asked for it: one axis at a time felt stiff)
             area.style().allow_concurrent_scroll = Some(true);
@@ -540,7 +642,7 @@ impl OfficeView {
                 }
                 Piece::Table(rows) => {
                     let scroll = &self.table_scrolls[i];
-                    let grid = self.grid(rows, None, None, 0, i, &mut n, &marks, Some(scroll));
+                    let grid = self.grid(rows, &self.col_widths(&col_chars(rows)), None, 0, i, &mut n, &marks, Some(scroll));
                     col.child(
                         div()
                             .relative()
@@ -684,6 +786,19 @@ fn col_chars(rows: &[Vec<String>]) -> Vec<usize> {
     chars
 }
 
+/// The columns to draw of a sheet scrolled `x` to the side in a view this wide: all of them, or of a sheet of more than
+/// [`WHOLE_COLS`] those in view and a few around them. Every cell is a selectable text, and a file can have thousands in a row.
+fn cols_in_view(widths: &[f32], x: f32, view: f32) -> Range<usize> {
+    if widths.len() <= WHOLE_COLS {
+        return 0..widths.len();
+    }
+    let ends = || widths.iter().scan(0.0, |end, w| { *end += w; Some(*end) });
+    let first = ends().take_while(|end| *end <= x).count();
+    let last = ends().take_while(|end| *end < x + view).count() + 1;
+    let last = (last + 2).min(widths.len());
+    first.saturating_sub(2).min(last)..last
+}
+
 /// Scroll `scroll` so that `line` (window coordinates) is inside its view, with a margin: down (`y`) and/or sideways (`x`).
 fn bring_into_view(scroll: &ScrollHandle, line: Bounds<Pixels>, y: bool, x: bool) {
     const MARGIN: Pixels = px(24.);
@@ -717,6 +832,26 @@ fn find(hay: &str, needle: &str) -> Vec<Range<usize>> {
         'ı' => 'i',
         l => l,
     };
+    // Plain ASCII on both sides, the usual cell: compared byte by byte, without building the folded text first (a big sheet is
+    // searched at every letter typed, and that was most of the time it took). The same matches: an ASCII letter folds to itself
+    // or its small letter, and ı and İ are not ASCII.
+    if hay.is_ascii() && needle.is_ascii() {
+        let (h, n) = (hay.as_bytes(), needle.as_bytes());
+        let mut out = Vec::new();
+        if n.is_empty() {
+            return out;
+        }
+        let mut i = 0;
+        while i + n.len() <= h.len() {
+            if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                out.push(i..i + n.len());
+                i += n.len();
+            } else {
+                i += 1;
+            }
+        }
+        return out;
+    }
     let n: Vec<char> = needle.chars().map(fold).collect();
     if n.is_empty() {
         return Vec::new();
@@ -983,6 +1118,37 @@ mod tests {
         assert_eq!(find("aaa", "aa"), vec![0..2]);
         assert!(find("anything", "").is_empty());
         assert!(find("short", "longer text").is_empty());
+    }
+
+    /// A CSV file becomes one sheet without a name, its first row the head; a line break inside quotes shows as a space, and a file
+    /// longer than the rows drawn says so.
+    #[test]
+    fn a_csv_file_becomes_one_sheet() {
+        use super::{CSV_COLS, CSV_ROWS, csv_sheet};
+        let s = csv_sheet("\u{feff}ad;not\r\nAli;\"iki\r\nsatır\"\r\nVeli;x\r\n", ';', false);
+        assert_eq!(s.name, "");
+        assert!(!s.cut);
+        assert_eq!(s.rows, vec![vec!["ad", "not"], vec!["Ali", "iki satır"], vec!["Veli", "x"]]);
+        let long = "a\n".repeat(CSV_ROWS + 3);
+        let s = csv_sheet(&long, ',', false);
+        assert_eq!((s.rows.len(), s.cut), (CSV_ROWS, true));
+        // (only the start of the file was read)
+        assert!(csv_sheet("a,b\n1,2\n", ',', true).cut);
+        // (a line of nothing but separators: more columns than a sheet has)
+        let s = csv_sheet(&format!("a,b\n{}\n", ",".repeat(50_000)), ',', false);
+        assert_eq!((s.rows[0].len(), s.rows[1].len(), s.cut), (2, CSV_COLS, true));
+    }
+
+    #[test]
+    fn a_wide_sheet_has_only_the_columns_in_view_drawn() {
+        use super::{CSV_COLS, WHOLE_COLS, cols_in_view};
+        assert_eq!(cols_in_view(&[50.0; WHOLE_COLS], 0.0, 400.0), 0..WHOLE_COLS, "one of few columns is drawn whole");
+        let wide = vec![50.0; CSV_COLS];
+        assert_eq!(cols_in_view(&wide, 0.0, 400.0), 0..10);
+        assert_eq!(cols_in_view(&wide, 5000.0, 400.0), 98..110);
+        assert_eq!(cols_in_view(&wide, 5025.0, 400.0), 98..111);
+        assert_eq!(cols_in_view(&wide, 50.0 * CSV_COLS as f32 - 400.0, 400.0).end, CSV_COLS, "scrolled to its end");
+        assert_eq!(cols_in_view(&wide, 1e9, 400.0), CSV_COLS - 2..CSV_COLS, "past its end, as after zooming out");
     }
 
     /// The emphasis and the matches of a text become separate, ordered styled stretches, a match over bold text keeping both.
