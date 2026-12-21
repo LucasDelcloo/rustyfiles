@@ -445,8 +445,10 @@ impl OfficeView {
         // numbered in reading order whichever cells are drawn, so a cell keeps its element (and its selection) as rows come and go
         let base = *n;
         *n += rows.len() * widths.len();
+        // the head is the first row with text: a sheet's empty rows above it are kept, so its rows keep Excel's numbers
+        let head_row = if sheet { rows.iter().position(|r| r.iter().any(|c| !c.is_empty())).unwrap_or(0) } else { 0 };
         for (ri, row) in rows.iter().enumerate().take(shown.end).skip(shown.start) {
-            let head = ri == 0;
+            let head = ri == head_row;
             let mut line = h_flex()
                 .items_stretch()
                 .when(sheet, |d| d.flex_none().h(px(row_h)).overflow_hidden())
@@ -582,28 +584,59 @@ impl OfficeView {
         let marks = self.marks();
         let mut n = 0usize;
         if self.sheet {
-            let sheet = self.sheets.get(self.chosen.min(self.sheets.len().saturating_sub(1)));
+            let sheet = self.sheets.get(self.chosen.min(self.sheets.len().saturating_sub(1))).filter(|s| !s.rows.is_empty());
+            // only the rows in view and a few around them: a sheet of thousands of cells, each a selectable text, made every frame of
+            // a scroll slow
+            let h = self.sheet_row_h();
+            let offset_y = f32::from(self.scroll.offset().y);
+            let rows = sheet.map(|s| {
+                let y = (-offset_y).max(0.0);
+                let view = f32::from(self.scroll.bounds().size.height);
+                let view = if view > 0.0 { view } else { 1200.0 };
+                let first = ((y / h) as usize).saturating_sub(8).min(s.rows.len());
+                let last = (((y + view) / h).ceil() as usize + 8).min(s.rows.len());
+                (s, first..last)
+            });
+            // Each row's number in a column on the left that stays when the sheet scrolls sideways, as in Excel (the user: "a row
+            // number in front everywhere"). The rows are counted as Excel counts them: an empty row of a workbook is kept by
+            // `rf_win::docs` for it, and a CSV file's first line is row 1.
+            let digits = sheet.map_or(1, |s| s.rows.len().to_string().len()).max(2);
+            let numbers_w = ((digits as f32 * 0.62 * self.base + 12.0) * z).ceil();
+            let numbers = rows.as_ref().map(|(_, shown)| {
+                // (lined up with the grid's rows: below its 1-pixel top border, moved as far as the sheet is scrolled down)
+                let mut col = v_flex().absolute().left_0().w_full().top(px(offset_y + 1.0 + shown.start as f32 * h));
+                for ri in shown.clone() {
+                    col = col.child(div().flex_none().h(px(h)).flex().items_center().justify_end().pr(px(6. * z)).child((ri + 1).to_string()));
+                }
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    // (clear of the sideways bar under the sheet)
+                    .bottom(px(12.))
+                    .w(px(numbers_w))
+                    .overflow_hidden()
+                    .bg(p.content_bg)
+                    .border_r_1()
+                    .border_color(p.border)
+                    .text_color(p.text_secondary)
+                    .child(col)
+            });
             let mut area = div()
                 .id("office-sheet")
                 .size_full()
-                // room on the right and under the grid for the two bars, which lie along the box's own edges
+                // room on the right and under the grid for the two bars, which lie along the box's own edges, and on the left for the
+                // row numbers, which lie over it
                 .pr_3()
                 .pb_3()
+                .when(numbers.is_some(), |d| d.pl(px(numbers_w)))
                 .overflow_scroll()
                 .track_scroll(&self.scroll)
-                .when_some(sheet.filter(|s| !s.rows.is_empty()), |d, s| {
-                    // only the rows in view and a few around them: a sheet of thousands of cells, each a selectable text, made every
-                    // frame of a scroll slow
-                    let h = self.sheet_row_h();
-                    let y = (-f32::from(self.scroll.offset().y)).max(0.0);
-                    let view = f32::from(self.scroll.bounds().size.height);
-                    let view = if view > 0.0 { view } else { 1200.0 };
-                    let first = ((y / h) as usize).saturating_sub(8).min(s.rows.len());
-                    let last = (((y + view) / h).ceil() as usize + 8).min(s.rows.len());
+                .when_some(rows, |d, (s, shown)| {
                     let widths = self.sheet_cols.get(self.chosen).map(|c| self.col_widths(c)).unwrap_or_default();
                     let view = f32::from(self.scroll.bounds().size.width);
                     let across = cols_in_view(&widths, -f32::from(self.scroll.offset().x), if view > 0.0 { view } else { 1200.0 });
-                    d.child(self.grid(&s.rows, &widths, Some((first..last, across)), self.chosen, 0, &mut n, &marks, None))
+                    d.child(self.grid(&s.rows, &widths, Some((shown, across)), self.chosen, 0, &mut n, &marks, None))
                 });
             // both ways at once, so a touchpad moves the sheet diagonally (the user asked for it: one axis at a time felt stiff)
             area.style().allow_concurrent_scroll = Some(true);
@@ -613,6 +646,7 @@ impl OfficeView {
                 .min_h_0()
                 .min_w_0()
                 .child(area)
+                .children(numbers)
                 .child(Scrollbar::horizontal("office-sheet-x", &self.scroll, ScrollbarMode::Always).ink(p.text_secondary))
                 .child(Scrollbar::vertical("office-sheet-y", &self.scroll, ScrollbarMode::Always).ink(p.text_secondary))
                 .into_any_element();
