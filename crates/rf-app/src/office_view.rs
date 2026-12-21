@@ -23,9 +23,10 @@ use crate::theme::{self, Palette};
 /// The zoom steps, as a browser has them.
 const ZOOMS: [f32; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 const ZOOM_100: usize = 5;
-/// How far Ctrl and the wheel must turn for one zoom step: a mouse's notch is about this much, and a touchpad's pinch, which comes
-/// as many small turns, adds up to it.
+/// How far Ctrl and the wheel must turn for one zoom step: a mouse's notch is about this much.
 const ZOOM_TURN_PX: f32 = 40.0;
+/// How far two fingers must spread (12 %) for one zoom step, as the file list's pinch (`folder_view`).
+const PINCH_STEP: f32 = 0.12;
 /// More matches than this are not marked (a single letter in a big sheet): the count says so.
 const MAX_HITS: usize = 2000;
 
@@ -103,6 +104,8 @@ pub struct OfficeView {
     chosen: usize,
     zoom: usize,
     zoom_turn: f32,
+    /// A pinch's spread not yet turned into a zoom step.
+    pinch_turn: f32,
     query: Entity<InputState>,
     needle: String,
     hits: Vec<Hit>,
@@ -148,6 +151,7 @@ impl OfficeView {
             chosen: 0,
             zoom: ZOOM_100,
             zoom_turn: 0.0,
+            pinch_turn: 0.0,
             query,
             needle: String::new(),
             hits: Vec::new(),
@@ -604,7 +608,7 @@ impl Render for OfficeView {
             // Ctrl and the wheel zoom (caught before the scroll areas inside take the turn as a scroll)
             .child(
                 canvas(|_, _, _| (), move |bounds, _, window, _| {
-                    let me = me.clone();
+                    let (me, pinch) = (me.clone(), me.clone());
                     window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture || !ev.modifiers.control || !bounds.contains(&ev.position) {
                             return;
@@ -615,6 +619,23 @@ impl Render for OfficeView {
                             while v.zoom_turn.abs() >= ZOOM_TURN_PX {
                                 let up = v.zoom_turn > 0.0;
                                 v.zoom_turn -= if up { ZOOM_TURN_PX } else { -ZOOM_TURN_PX };
+                                v.zoom_by(if up { 1 } else { -1 }, cx);
+                            }
+                        });
+                        cx.stop_propagation();
+                    });
+                    // Two fingers spread or pinched on a touchpad zoom too. Windows reports that gesture as a pinch of its own
+                    // (Direct Manipulation), not as Ctrl and the wheel, so the zoom above never saw it (the user: "zooming does not
+                    // work yet with my touchpad and two fingers").
+                    window.on_mouse_event(move |ev: &PinchEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture || !bounds.contains(&ev.position) {
+                            return;
+                        }
+                        let _ = pinch.update(cx, |v, cx| {
+                            v.pinch_turn += ev.delta;
+                            while v.pinch_turn.abs() >= PINCH_STEP {
+                                let up = v.pinch_turn > 0.0;
+                                v.pinch_turn -= if up { PINCH_STEP } else { -PINCH_STEP };
                                 v.zoom_by(if up { 1 } else { -1 }, cx);
                             }
                         });
