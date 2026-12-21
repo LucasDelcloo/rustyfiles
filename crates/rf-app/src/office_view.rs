@@ -31,9 +31,15 @@ const MAX_HITS: usize = 2000;
 
 /// The text of one Office file, drawn by an `OfficeView` kept under `id` (one per place it is shown), at `base_px` for 100 %.
 pub fn office_view(id: &'static str, text: &str, sheet: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> AnyElement {
+    office_view_entity(id, text, sheet, p, base_px, window, cx).into_any_element()
+}
+
+/// [`office_view`] as the view itself, for a window that has to know whether its find box has the keyboard
+/// ([`OfficeView::has_keys`]).
+pub(crate) fn office_view_entity(id: &'static str, text: &str, sheet: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> Entity<OfficeView> {
     let view = window.use_keyed_state(id, cx, |window, cx| OfficeView::new(id, window, cx));
     view.update(cx, |v, cx| v.set(text, sheet, *p, base_px, cx));
-    view.into_any_element()
+    view
 }
 
 /// One sheet of a workbook read by rustyfiles: its name (from the `## name` heading `rf_win::docs` writes over it), its rows, and
@@ -111,6 +117,12 @@ pub struct OfficeView {
 }
 
 impl OfficeView {
+    /// The find box has the keyboard: a key typed is the search's, not a shortcut of the window around it (Space closed the
+    /// Space window while a search was typed).
+    pub(crate) fn has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.query.read(cx).focus_handle(cx).is_focused(window)
+    }
+
     fn new(id: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Metinde ara")));
         let sub = cx.subscribe_in(&query, window, |this: &mut Self, q, ev: &InputEvent, _window, cx| match ev {

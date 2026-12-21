@@ -19,6 +19,8 @@ pub struct DocumentViewer {
 
 pub(super) struct DocView {
     doc: Option<Result<Shown, String>>,
+    /// An Office file's view, once drawn: the window asks it whether its find box has the keyboard.
+    office_ui: Option<Entity<crate::office_view::OfficeView>>,
 }
 
 pub(super) enum Shown {
@@ -48,7 +50,7 @@ impl DocView {
                     cx.notify();
                 });
             }).detach();
-            Self { doc: None }
+            Self { doc: None, office_ui: None }
         })
     }
 }
@@ -63,6 +65,8 @@ impl Render for DocView {
             Some(Ok(Shown::Office { md, sheet })) => {
                 // the white page of the preview's setting too (`preview_office_light`)
                 let paper = crate::preview::Preview::office_palette(&p, cx).unwrap_or(p);
+                let ui = crate::office_view::office_view_entity("dl-office", md, *sheet, &paper, 14.0, window, cx);
+                self.office_ui = Some(ui.clone());
                 div()
                     .size_full()
                     .flex()
@@ -71,7 +75,7 @@ impl Render for DocView {
                     .text_color(paper.text)
                     .px_6()
                     .py_4()
-                    .child(crate::office_view::office_view("dl-office", md, *sheet, &paper, 14.0, window, cx))
+                    .child(ui)
                     .into_any_element()
             }
             _ => div().size_full().p_6().text_sm().text_color(p.text_secondary).child(t!("Açılıyor…")).into_any_element(),
@@ -122,6 +126,10 @@ impl Viewer for DocumentViewer {
             Some(v) => v.clone().into_any_element(),
             None => div().into_any_element(),
         }
+    }
+    fn has_keys(&self, window: &Window, cx: &App) -> bool {
+        let ui = self.view.as_ref().and_then(|v| v.read(cx).office_ui.clone());
+        ui.is_some_and(|ui| ui.read(cx).has_keys(window, cx))
     }
     fn cleanup(&mut self) {
         self.view = None;
