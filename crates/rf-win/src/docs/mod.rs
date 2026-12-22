@@ -7,6 +7,7 @@
 pub mod binary;
 mod numfmt;
 mod word;
+pub mod word_page;
 
 use std::borrow::Cow;
 use std::collections::HashMap;

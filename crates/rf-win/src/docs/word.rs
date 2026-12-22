@@ -11,7 +11,7 @@ use roxmltree::Node;
 use super::{Para, attr, child, end, on, open_zip, push_block, table, zip_text};
 
 /// How far a style is followed to the ones it is based on (a file can name them in a circle).
-const STYLE_DEPTH: usize = 12;
+pub(super) const STYLE_DEPTH: usize = 12;
 /// Word's list levels.
 const LEVELS: usize = 9;
 
@@ -29,11 +29,11 @@ fn heading_level(style: &str) -> Option<usize> {
 }
 
 /// A child's `w:val`.
-fn val<'a>(n: Node<'a, '_>, name: &str) -> Option<&'a str> {
+pub(super) fn val<'a>(n: Node<'a, '_>, name: &str) -> Option<&'a str> {
     child(n, name).and_then(|c| attr(c, "val"))
 }
 
-fn is(n: Node, name: &str) -> bool {
+pub(super) fn is(n: Node, name: &str) -> bool {
     n.tag_name().name() == name
 }
 
@@ -56,7 +56,7 @@ struct Level {
 }
 
 #[derive(Default)]
-struct Word {
+pub(super) struct Word {
     styles: HashMap<String, Style>,
     /// The levels of each list definition.
     lists: HashMap<String, Vec<Level>>,
@@ -73,14 +73,16 @@ struct Word {
 }
 
 /// What stands before a list item.
-struct Item {
-    level: usize,
+pub(super) struct Item {
+    /// The definition of its list (`abstractNumId`); empty when the file has none.
+    pub(super) list: String,
+    pub(super) level: usize,
     /// Its number as Word shows it (`1.`, `a)`, `2.3`); empty for a bullet.
-    label: String,
+    pub(super) label: String,
 }
 
 impl Word {
-    fn new(styles: Option<&str>, numbering: Option<&str>, rels: Option<&str>) -> Self {
+    pub(super) fn new(styles: Option<&str>, numbering: Option<&str>, rels: Option<&str>) -> Self {
         let mut w = Word::default();
         // (either can be missing or damaged: the text is still worth showing)
         if let Some(doc) = styles.and_then(|x| roxmltree::Document::parse(x).ok()) {
@@ -151,7 +153,7 @@ impl Word {
     }
 
     /// What stands before this paragraph, when it is in a list; it is counted.
-    fn item(&mut self, props: Option<Node>, style: Option<&str>) -> Option<Item> {
+    pub(super) fn item(&mut self, props: Option<Node>, style: Option<&str>) -> Option<Item> {
         let own = props.and_then(|p| child(p, "numPr"));
         let level = own.and_then(|n| val(n, "ilvl")).and_then(|v| v.parse::<usize>().ok());
         let num = own.and_then(|n| val(n, "numId")).map(str::to_string).or_else(|| self.of_style(style?, |s| s.num.clone()));
@@ -159,7 +161,7 @@ impl Word {
         if num.as_deref() == Some("0") || (num.is_none() && own.is_none()) {
             return None;
         }
-        let bullet = Item { level: level.unwrap_or(0).min(LEVELS - 1), label: String::new() };
+        let bullet = Item { list: String::new(), level: level.unwrap_or(0).min(LEVELS - 1), label: String::new() };
         let Some((num, (list, over))) = num.and_then(|n| self.nums.get_key_value(&n)) else { return Some(bullet) };
         let Some(levels) = self.lists.get(list) else { return Some(bullet) };
         let level = level.or_else(|| levels.iter().position(|l| l.style.is_some() && l.style.as_deref() == style)).unwrap_or(0);
@@ -174,7 +176,7 @@ impl Word {
         counts[level] = Some(counts[level].map_or(def.start, |n| n.saturating_add(1)));
         counts[level + 1..].fill(None);
         if def.fmt == "bullet" || def.fmt == "none" {
-            return Some(Item { level, label: String::new() });
+            return Some(Item { list: list.clone(), level, label: String::new() });
         }
         let mut label = String::new();
         let mut chars = def.text.chars().peekable();
@@ -189,7 +191,7 @@ impl Word {
             }
         }
         // (it goes into a comment of the Markdown, which it must not end)
-        Some(Item { level, label: label.replace(['<', '>', '\n'], "").trim().to_string() })
+        Some(Item { list: list.clone(), level, label: label.replace(['<', '>', '\n'], "").trim().to_string() })
     }
 
     /// The rows of a table: a cell that covers several columns leaves the others empty, so what comes after stays in its column.
@@ -242,10 +244,15 @@ impl Word {
         }
     }
 
+    /// The file in the document that its text calls `rel`.
+    pub(super) fn file(&self, rel: &str) -> Option<&str> {
+        self.rels.get(rel).map(String::as_str)
+    }
+
     /// A picture as a line of the text: its width and height in pixels, what is cropped off its left, top, right and bottom (in
     /// 1/100000 of it), and the file in the document. In a comment, which no text of a document can be.
     fn picture(&self, p: &Picture) -> Option<String> {
-        let file = self.rels.get(p.rel).filter(|f| !f.contains("--") && !f.contains('\n'))?;
+        let file = self.file(p.rel).filter(|f| !f.contains("--") && !f.contains('\n'))?;
         let [l, t, r, b] = p.crop;
         Some(format!("<!-- picture {} {} {l} {t} {r} {b} {file} -->", p.size.0, p.size.1))
     }
@@ -327,7 +334,7 @@ fn number(n: usize, fmt: &str) -> String {
 }
 
 /// The children of this name, those inside a content control too.
-fn inside<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Vec<Node<'a, 'i>> {
+pub(super) fn inside<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Vec<Node<'a, 'i>> {
     let mut out = Vec::new();
     for c in n.children() {
         if is(c, name) {
@@ -340,12 +347,12 @@ fn inside<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Vec<Node<'a, 'i>> {
 }
 
 /// A picture in a paragraph.
-struct Picture<'a> {
+pub(super) struct Picture<'a> {
     /// What the text calls its file (see `Word::rels`).
-    rel: &'a str,
+    pub(super) rel: &'a str,
     /// Its size on the page, in pixels of 1/96 inch.
-    size: (u32, u32),
-    crop: [u32; 4],
+    pub(super) size: (u32, u32),
+    pub(super) crop: [u32; 4],
 }
 
 /// The text of a paragraph, with and without its marks, and the text boxes and pictures that hang on it.
@@ -393,7 +400,7 @@ fn run<'a, 'i>(r: Node<'a, 'i>, out: &mut Text<'a, 'i>) {
 }
 
 /// A `pic` of a drawing.
-fn picture<'a>(pic: Node<'a, '_>) -> Option<Picture<'a>> {
+pub(super) fn picture<'a>(pic: Node<'a, '_>) -> Option<Picture<'a>> {
     let rel = pic.descendants().find(|n| is(*n, "blip")).and_then(|b| attr(b, "embed"))?;
     // (its own size; in a group that is in the group's measure, which is mostly the page's)
     let ext = pic.descendants().find(|n| is(*n, "ext") && attr(*n, "cx").is_some())?;

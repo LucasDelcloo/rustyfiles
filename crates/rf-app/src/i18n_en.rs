@@ -277,6 +277,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Excel dosyaları", "Excel files"),
     ("Tüm Office dosyaları", "All Office files"),
     ("Office metni açık zeminde", "Office text on a light background"),
+    ("Word dosyaları sayfa olarak", "Word files as pages"),
+    ("rustyfiles'ın okuduğu Word metni, belgenin kendi yazı tipleri ve kenar boşluklarıyla sayfa sayfa gösterilir", "The Word text rustyfiles reads is shown page by page, with the document's own fonts and margins"),
     ("rustyfiles'ın okuduğu Office metni, temadan bağımsız olarak bir sayfa gibi açık zeminde koyu yazıyla gösterilir", "The Office text rustyfiles reads is shown dark on light, like a page, whatever the theme"),
     ("İki dosya seçiliyken (ya da bölünmüş sekmenin her panelinde birer dosya) önizleme farklarını göstermeyi önerir", "With two files selected (or one in each pane of a split tab), the preview offers to show their differences"),
     ("2 dosya seçili", "2 files selected"),

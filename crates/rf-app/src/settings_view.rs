@@ -4296,6 +4296,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("rustyfiles'ın okuduğu Office metni, temadan bağımsız olarak bir sayfa gibi açık zeminde koyu yazıyla gösterilir")),
         sw("preview-office-light", p, s.preview_office_light, |s, v| s.preview_office_light = v),
     )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
+        L::FileText,
+        t!("Word dosyaları sayfa olarak"),
+        Some(t!("rustyfiles'ın okuduğu Word metni, belgenin kendi yazı tipleri ve kenar boşluklarıyla sayfa sayfa gösterilir")),
+        sw("preview-word-pages", p, s.preview_word_pages, |s, v| s.preview_word_pages = v),
+    )));
     // the sidebar's rows and the tabs with Windows' own pictures, as the Explorer look has them (issue 1211); that look has them anyway
     if !s.windows_file_explorer_theme {
         v.push((ag(AppearanceGroup::Sidebar), card(

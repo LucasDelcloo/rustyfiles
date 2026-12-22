@@ -155,7 +155,7 @@ fn handle(msg: Msg, cx: &mut App) {
             let old = cx.global::<crate::settings::Settings>();
             let changed = crate::settings::window_theme_changed(old, &settings);
             // (what an Office preview on screen is drawn with: drawn again at once)
-            let page_changed = old.preview_office_light != settings.preview_office_light;
+            let page_changed = old.preview_office_light != settings.preview_office_light || old.preview_word_pages != settings.preview_word_pages;
             cx.set_global(settings);
             if changed {
                 crate::settings::apply_window_theme(cx);

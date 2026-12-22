@@ -321,6 +321,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     // page colour it had started with)
     let directlook_reload = window_changed
         || s.preview_office_light != old.preview_office_light
+        || s.preview_word_pages != old.preview_word_pages
         || s.run_in_background != old.run_in_background
         || s.hide_tray_icon != old.hide_tray_icon;
     // the dialog DLL reads its per-app list from a file of its own (issue 371)

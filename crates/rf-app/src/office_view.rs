@@ -22,6 +22,8 @@ use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 use crate::t;
 use crate::theme::{self, Palette};
 
+mod page;
+
 /// The zoom steps, as a browser has them.
 const ZOOMS: [f32; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 const ZOOM_100: usize = 5;
@@ -109,6 +111,10 @@ struct Emph {
     bold: bool,
     italic: bool,
     strike: bool,
+    /// Only in a Word text drawn as pages.
+    underline: bool,
+    color: Option<Hsla>,
+    back: Option<Hsla>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -241,6 +247,13 @@ pub struct OfficeView {
     pictures: HashMap<usize, Option<Arc<RenderImage>>>,
     /// The pictures being read, one after the other.
     reading: Option<Task<()>>,
+    /// A Word text is drawn as pages: what the button says, before the setting (`preview_word_pages`).
+    as_pages: Option<bool>,
+    /// What the text was last read as, to see that the setting changed.
+    paged: bool,
+    /// Its pages, once they are read.
+    pages: Option<rf_win::docs::word_page::Pages>,
+    heights: page::Heights,
     chosen: usize,
     zoom: usize,
     zoom_turn: f32,
@@ -301,6 +314,10 @@ impl OfficeView {
             file: PathBuf::new(),
             pictures: HashMap::new(),
             reading: None,
+            as_pages: None,
+            paged: false,
+            pages: None,
+            heights: page::Heights::default(),
             chosen: 0,
             zoom: ZOOM_100,
             zoom_turn: 0.0,
@@ -326,7 +343,7 @@ impl OfficeView {
         let look = self.sheet != sheet || self.base != base || self.p.content_bg != p.content_bg || self.p.text != p.text || self.p.accent != p.accent;
         self.p = p;
         self.base = base;
-        let same = self.csv.is_none() && self.sheet == sheet && self.text.len() == text.len() && self.text.as_str().as_ptr() == text.as_str().as_ptr();
+        let same = self.csv.is_none() && self.sheet == sheet && self.text.len() == text.len() && self.text.as_str().as_ptr() == text.as_str().as_ptr() && self.paged == self.shows_pages(cx);
         if same && !look {
             return;
         }
@@ -334,12 +351,19 @@ impl OfficeView {
             self.text = text.clone();
             self.file = file.to_path_buf();
             self.forget_pictures(cx);
+            self.pages = None;
             self.sheet = sheet;
             self.csv = None;
             self.parse = None;
             self.chosen = 0;
             self.scroll.set_offset(point(px(0.), px(0.)));
             self.at = 0;
+            self.paged = self.shows_pages(cx);
+            if self.paged {
+                self.read_pages(cx);
+                cx.notify();
+                return;
+            }
             let parse = move |t: &str| {
                 let sheets = if sheet { office_sheets(t) } else { Vec::new() };
                 let cols: Vec<_> = sheets.iter().map(|s| col_chars(&s.rows)).collect();
@@ -381,10 +405,67 @@ impl OfficeView {
         self.read_pictures(cx);
     }
 
+    /// A Word file, which can be drawn as pages.
+    fn is_word(&self) -> bool {
+        self.file.extension().is_some_and(|e| ["docx", "docm", "dotx"].iter().any(|w| e.eq_ignore_ascii_case(w)))
+    }
+
+    fn shows_pages(&self, cx: &App) -> bool {
+        self.is_word() && self.as_pages.unwrap_or_else(|| cx.global::<crate::settings::Settings>().preview_word_pages)
+    }
+
+    /// Reads the file as pages, off the interface thread. One that cannot be read so is drawn as text.
+    fn read_pages(&mut self, cx: &mut Context<Self>) {
+        self.pieces.clear();
+        self.table_scrolls.clear();
+        self.sheets.clear();
+        self.sheet_cols.clear();
+        self.hits.clear();
+        self.heights.borrow_mut().clear();
+        let file = self.file.clone();
+        let read = cx.background_spawn(async move { rf_win::docs::word_page::pages(&file) });
+        self.parse = Some(cx.spawn(async move |this, cx| {
+            let pages = read.await;
+            let _ = this.update(cx, |v, cx| {
+                match pages {
+                    Some(mut pages) => {
+                        page::use_fonts(&mut pages, &cx.text_system().all_font_names());
+                        v.pages = Some(pages);
+                        v.search();
+                        v.at = 0;
+                        v.read_pictures(cx);
+                    }
+                    None => {
+                        let pieces = office_pieces(&v.text);
+                        v.show((Vec::new(), Vec::new(), pieces), cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// From pages to text and back, at the top.
+    fn turn_pages(&mut self, cx: &mut Context<Self>) {
+        self.paged = !self.shows_pages(cx);
+        self.as_pages = Some(self.paged);
+        self.forget_pictures(cx);
+        self.pages = None;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        if self.paged {
+            self.read_pages(cx);
+        } else {
+            self.parse = None;
+            let pieces = office_pieces(&self.text);
+            self.show((Vec::new(), Vec::new(), pieces), cx);
+        }
+        cx.notify();
+    }
+
     /// Reads the pictures of the text one after the other, off the interface thread; each is drawn as it comes, in the room that was
     /// kept for it.
     fn read_pictures(&mut self, cx: &mut Context<Self>) {
-        let pics: Vec<(usize, Picture)> = self.pieces.iter().enumerate().filter_map(|(i, p)| if let Piece::Picture(pic) = p { Some((i, pic.clone())) } else { None }).collect();
+        let pics: Vec<(usize, Picture)> = if let Some(pages) = &self.pages { page::pictures(pages) } else { self.pieces.iter().enumerate().filter_map(|(i, p)| if let Piece::Picture(pic) = p { Some((i, pic.clone())) } else { None }).collect() };
         if pics.is_empty() {
             return;
         }
@@ -429,7 +510,9 @@ impl OfficeView {
             self.text = SharedString::default();
             self.sheet = true;
             self.csv = Some((text.clone(), ext.to_string()));
+            self.file = PathBuf::new();
             self.forget_pictures(cx);
+            self.pages = None;
             self.sheets.clear();
             self.sheet_cols.clear();
             self.pieces.clear();
@@ -484,6 +567,11 @@ impl OfficeView {
                 for (c, cell) in row.iter().enumerate() {
                     add(&mut hits, s, 0, r, c, cell);
                 }
+            }
+        }
+        for (_, i, block) in self.pages.iter().flat_map(page::all) {
+            if let rf_win::docs::word_page::Block::Para(para) = block {
+                add(&mut hits, 0, i, 0, 0, &para.text);
             }
         }
         for (i, piece) in self.pieces.iter().enumerate() {
@@ -573,8 +661,10 @@ impl OfficeView {
         self.zoom = zoom;
         let new = still(self);
         let (view, off) = (self.view(), self.scroll.offset());
+        let from = ZOOMS.iter().position(|s| *s == z).unwrap_or(ZOOM_100);
+        let x = if self.pages.is_some() { self.paper_offset(f32::from(off.x), from, zoom) } else { zoomed_offset(f32::from(off.x), view.0, (old.0, new.0), ZOOMS[zoom] / z) };
         self.scroll.set_offset(point(
-            px(zoomed_offset(f32::from(off.x), view.0, (old.0, new.0), ZOOMS[zoom] / z)),
+            px(x),
             px(zoomed_offset(f32::from(off.y), view.1, (old.1, new.1), new.2 / old.2)),
         ));
         cx.notify();
@@ -847,6 +937,8 @@ impl OfficeView {
                     .child(self.tool("office-next", L::ChevronDown, found, cx, |v, cx| v.step(1, cx)))
             })
             .child(div().flex_none().w(px(1.)).h(px(16.)).mx_1().bg(p.divider))
+            // a Word text as pages, or as text that fills the pane
+            .when(self.is_word(), |d| d.child(self.tool("office-as-pages", L::FileText, true, cx, |v, cx| v.turn_pages(cx)).when(self.pages.is_some(), |d| d.bg(p.hover))))
             .child(self.tool("office-zoom-out", L::ZoomOut, self.zoom > 0, cx, |v, cx| v.zoom_by(-1, cx)))
             .child(
                 div()
@@ -893,7 +985,24 @@ impl OfficeView {
         tabs
     }
 
-    fn body(&self) -> AnyElement {
+    /// A picture in the room that is kept for it, so the text does not move when the picture comes: `width` wide, but never wider than
+    /// what it stands in.
+    fn picture_el(&self, i: usize, size: (f32, f32), width: f32) -> Div {
+        let p = &self.p;
+        let room = div().w(px(width)).max_w_full().aspect_ratio(size.0 / size.1).flex_none();
+        match self.pictures.get(&i) {
+            Some(Some(image)) => room.child(img(image.clone()).size_full()),
+            // (not read yet)
+            None => room.rounded(theme::RADIUS_SM).bg(p.hover),
+            // (a kind that is not shown here)
+            Some(None) => room.rounded(theme::RADIUS_SM).border_1().border_color(p.border).flex().items_center().justify_center().child(Icon::new(L::Image).text_color(p.text_secondary)),
+        }
+    }
+
+    fn body(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(pages) = &self.pages {
+            return self.paper_body(pages, cx);
+        }
         let (p, z) = (&self.p, ZOOMS[self.zoom]);
         let marks = self.marks();
         let mut n = 0usize;
@@ -909,15 +1018,7 @@ impl OfficeView {
         for (i, piece) in self.pieces.iter().enumerate() {
             col = match piece {
                 Piece::Picture(pic) => {
-                    // (never wider than the text; its height follows, so the text does not move when the picture comes)
-                    let room = div().w(px(pic.size.0 * z * self.base / WORD_PX)).max_w_full().aspect_ratio(pic.size.0 / pic.size.1).flex_none();
-                    col.child(match self.pictures.get(&i) {
-                        Some(Some(image)) => room.child(img(image.clone()).size_full()),
-                        // (not read yet)
-                        None => room.rounded(theme::RADIUS_SM).bg(p.hover),
-                        // (a kind that is not shown here)
-                        Some(None) => room.rounded(theme::RADIUS_SM).border_1().border_color(p.border).flex().items_center().justify_center().child(Icon::new(L::Image).text_color(p.text_secondary)),
-                    })
+                    col.child(self.picture_el(i, pic.size, pic.size.0 * z * self.base / WORD_PX))
                 }
                 Piece::Para(para) => {
                     n += 1;
@@ -1077,7 +1178,7 @@ impl Render for OfficeView {
                     .text_size(px(self.base * z))
                     // a click in the text takes the keys (Ctrl+F, the zoom keys) to this view
                     .on_mouse_down(MouseButton::Left, cx.listener(|v, _, window, cx| window.focus(&v.focus, cx)))
-                    .child(self.body()),
+                    .child(self.body(cx)),
             )
             .when(cut, |d| d.child(div().flex_none().pt_1().text_xs().text_color(p.text_secondary).child(t!("Önizleme sayfanın yalnızca başını gösteriyor"))))
     }
@@ -1239,6 +1340,11 @@ fn style_runs(len: usize, emph: &[(Range<usize>, Emph)], marks: &[(Range<usize>,
             if e.strike {
                 st.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: None });
             }
+            if e.underline {
+                st.underline = Some(UnderlineStyle { thickness: px(1.), ..UnderlineStyle::default() });
+            }
+            st.color = e.color;
+            st.background_color = e.back;
             any = true;
         }
         if let Some((_, cur)) = marks.iter().find(|(r, _)| r.start <= a && b <= r.end) {
@@ -1550,7 +1656,7 @@ mod tests {
         assert_eq!(text, "Plain bold and it or both gone 5 * 3");
         let b = Emph { bold: true, ..Emph::default() };
         let i = Emph { italic: true, ..Emph::default() };
-        let bi = Emph { bold: true, italic: true, strike: false };
+        let bi = Emph { bold: true, italic: true, ..Emph::default() };
         let s = Emph { strike: true, ..Emph::default() };
         assert_eq!(emph, vec![(6..10, b), (15..17, i), (21..25, bi), (26..30, s)]);
         assert_eq!(parse_inline("no marks"), ("no marks".to_string(), vec![]));
