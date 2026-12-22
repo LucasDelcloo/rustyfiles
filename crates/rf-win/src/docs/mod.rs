@@ -6,6 +6,7 @@
 
 pub mod binary;
 mod numfmt;
+mod word;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -62,7 +63,7 @@ pub fn kind_of(ext: &str, head: &[u8]) -> Option<Kind> {
 /// Reads the file as its kind.
 pub fn read(path: &Path, kind: Kind, tr: Tr) -> Result<Doc> {
     Ok(match kind {
-        Kind::Docx => Doc::Markdown(docx(path)?),
+        Kind::Docx => Doc::Markdown(word::docx(path)?),
         Kind::Xlsx => Doc::Markdown(xlsx(path)?),
         Kind::Pptx => Doc::Markdown(pptx(path)?),
         Kind::Odf => Doc::Markdown(odf(path)?),
@@ -163,12 +164,16 @@ impl Para {
         };
         let strike = if self.style.2 { "~~" } else { "" };
         self.out.push_str(lead);
-        self.out.push_str(strike);
-        self.out.push_str(mark);
-        // a line break inside a paragraph is a hard break
-        self.out.push_str(&esc(core).replace('\n', "  \n"));
-        self.out.push_str(mark);
-        self.out.push_str(strike);
+        // a line break inside a paragraph is a hard break, and each line has marks of its own: the previews read line by line
+        for (i, line) in core.split('\n').enumerate() {
+            if i > 0 {
+                self.out.push_str("  \n");
+            }
+            let line = line.trim();
+            if !line.is_empty() {
+                self.out.push_str(&format!("{strike}{mark}{}{mark}{strike}", esc(line)));
+            }
+        }
         self.out.push_str(trail);
     }
 
@@ -221,7 +226,7 @@ pub(crate) fn table(rows: &[Vec<String>]) -> String {
     out
 }
 
-// ---------------------------------------------------------------- docx
+// ---------------------------------------------------------------- XML of the Office formats
 
 fn attr<'a>(n: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
     n.attributes().find(|a| a.name() == name).map(|a| a.value())
@@ -234,85 +239,6 @@ fn child<'a, 'i>(n: roxmltree::Node<'a, 'i>, name: &str) -> Option<roxmltree::No
 /// A run property that is on: present, and not switched off with val="0" / "false".
 fn on(props: Option<roxmltree::Node>, name: &str) -> bool {
     props.and_then(|p| child(p, name)).is_some_and(|b| !matches!(attr(b, "val"), Some("0" | "false" | "none")))
-}
-
-/// Heading level of a paragraph style ("Heading2", Word's Turkish "Balk2", "Title").
-fn heading_level(style: &str) -> Option<usize> {
-    let s = style.to_ascii_lowercase();
-    if s == "title" || s == "konubal" {
-        return Some(1);
-    }
-    if s == "subtitle" || s == "altyaz" {
-        return Some(2);
-    }
-    let digits = s.strip_prefix("heading").or_else(|| s.strip_prefix("balk"))?;
-    digits.parse::<usize>().ok().filter(|n| (1..=6).contains(n))
-}
-
-fn docx_para(p: roxmltree::Node) -> (String, Option<usize>, bool) {
-    let props = child(p, "pPr");
-    let level = props.and_then(|pp| child(pp, "pStyle")).and_then(|s| attr(s, "val")).and_then(heading_level);
-    let listed = props.is_some_and(|pp| child(pp, "numPr").is_some());
-    let mut para = Para::default();
-    for r in p.descendants().filter(|n| n.tag_name().name() == "r") {
-        let rp = child(r, "rPr");
-        let (bold, italic) = (on(rp, "b"), on(rp, "i"));
-        for c in r.children() {
-            match c.tag_name().name() {
-                "t" => para.text(c.text().unwrap_or(""), bold, italic),
-                "tab" => para.text("\t", bold, italic),
-                "br" | "cr" => para.text("\n", bold, italic),
-                _ => {}
-            }
-        }
-    }
-    (para.finish(), level, listed)
-}
-
-fn docx_blocks(parent: roxmltree::Node, out: &mut String) -> bool {
-    for n in parent.children() {
-        let ok = match n.tag_name().name() {
-            "p" => {
-                let (text, level, listed) = docx_para(n);
-                match (level, listed) {
-                    // (a heading carries no marks of its own)
-                    (Some(l), _) => push_block(out, &format!("{} {}", "#".repeat(l), text.replace("**", "").trim())),
-                    (None, true) => push_block(out, &format!("- {}", text.trim())),
-                    _ => push_block(out, &text),
-                }
-            }
-            "tbl" => {
-                let rows: Vec<Vec<String>> = n
-                    .children()
-                    .filter(|r| r.tag_name().name() == "tr")
-                    .map(|r| {
-                        r.children()
-                            .filter(|c| c.tag_name().name() == "tc")
-                            .map(|c| c.descendants().filter(|t| t.tag_name().name() == "t").filter_map(|t| t.text()).collect::<Vec<_>>().join(" "))
-                            .collect()
-                    })
-                    .collect();
-                push_block(out, &table(&rows))
-            }
-            // content controls and the like wrap ordinary blocks
-            "sdt" | "sdtContent" | "customXml" | "smartTag" => docx_blocks(n, out),
-            _ => true,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
-}
-
-fn docx(path: &Path) -> Result<String> {
-    let mut zip = open_zip(path)?;
-    let xml = zip_text(&mut zip, "word/document.xml").context(crate::tr::tr("Belgede metin bulunamadı"))?;
-    let doc = roxmltree::Document::parse(&xml).context(crate::tr::tr("Belge okunamadı"))?;
-    let Some(body) = doc.descendants().find(|n| n.tag_name().name() == "body") else { bail!(crate::tr::tr("Belgede metin bulunamadı")) };
-    let mut out = String::new();
-    docx_blocks(body, &mut out);
-    Ok(end(out))
 }
 
 // ---------------------------------------------------------------- udf (UYAP)
@@ -978,7 +904,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn zip_of(path: &Path, files: &[(&str, &str)]) {
+    pub(super) fn zip_of(path: &Path, files: &[(&str, &str)]) {
         let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
         for (name, text) in files {
             z.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
@@ -987,7 +913,7 @@ mod tests {
         z.finish().unwrap();
     }
 
-    fn tmp(name: &str) -> std::path::PathBuf {
+    pub(super) fn tmp(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("rf-docs-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d.join(name)

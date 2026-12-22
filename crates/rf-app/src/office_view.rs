@@ -104,7 +104,8 @@ struct Emph {
 #[derive(Debug, PartialEq)]
 enum ParaKind {
     Heading(usize),
-    Bullet,
+    /// A list item: how deep it stands, and its number as Word shows it (empty: a bullet).
+    Item(usize, String),
     Body,
 }
 
@@ -809,7 +810,7 @@ impl OfficeView {
             col = match piece {
                 Piece::Para(para) => {
                     n += 1;
-                    let size = match para.kind {
+                    let size = match &para.kind {
                         ParaKind::Heading(1) => 1.5,
                         ParaKind::Heading(2) => 1.3,
                         ParaKind::Heading(_) => 1.15,
@@ -822,7 +823,14 @@ impl OfficeView {
                             .items_start()
                             .text_size(px(self.base * z * size))
                             .when(matches!(para.kind, ParaKind::Heading(_)), |d| d.font_weight(FontWeight::BOLD).pt(px(4. * z)))
-                            .when(para.kind == ParaKind::Bullet, |d| d.child(div().flex_none().w(px(14. * z)).child("•")))
+                            .map(|d| match &para.kind {
+                                ParaKind::Item(level, label) => {
+                                    let mark = div().flex_none().ml(px(20. * z * *level as f32));
+                                    // (a number can be long, "2.1.3.": the text starts after it)
+                                    d.child(if label.is_empty() { mark.w(px(14. * z)).child("•") } else { mark.min_w(px(22. * z)).pr(px(6. * z)).child(label.clone()) })
+                                }
+                                _ => d,
+                            })
                             .child(div().flex_1().min_w_0().child(text)),
                     )
                 }
@@ -1182,12 +1190,16 @@ fn office_pieces(md: &str) -> Vec<Piece> {
     for block in office_blocks(md) {
         match block {
             OfficeBlock::Text(text) => {
-                for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                for raw in text.lines().filter(|l| !l.trim().is_empty()) {
+                    let line = raw.trim();
                     let hashes = line.chars().take_while(|&c| c == '#').count();
                     let (kind, rest) = if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
                         (ParaKind::Heading(hashes), &line[hashes + 1..])
                     } else if let Some(rest) = line.strip_prefix("- ") {
-                        (ParaKind::Bullet, rest)
+                        // (`docs::word`: three spaces for each level, the number in a comment, which no text of a file can be)
+                        let level = (raw.len() - raw.trim_start_matches(' ').len()) / 3;
+                        let (label, rest) = rest.strip_prefix("<!-- ").and_then(|r| r.split_once(" -->")).unwrap_or(("", rest));
+                        (ParaKind::Item(level.min(8), label.to_string()), rest)
                     } else {
                         (ParaKind::Body, line)
                     };
@@ -1364,6 +1376,18 @@ mod tests {
 
     /// A Word line loses its Markdown: escapes, and the stars and tildes of bold, italic and struck-through text, whose stretches
     /// are kept (they are drawn, and copying gives the plain text).
+    #[test]
+    fn list_items_keep_their_level_and_number() {
+        use super::{ParaKind, Piece, office_pieces};
+        let of = |md: &str| match office_pieces(md).remove(0) {
+            Piece::Para(p) => (p.kind, p.text),
+            Piece::Table(_) => panic!(),
+        };
+        assert_eq!(of("- point"), (ParaKind::Item(0, String::new()), "point".into()));
+        assert_eq!(of("      - <!-- 2.a) --> **bold**"), (ParaKind::Item(2, "2.a)".into()), "bold".into()));
+        assert_eq!(of("- \\<!-- text --> x"), (ParaKind::Item(0, String::new()), "<!-- text --> x".into()));
+    }
+
     #[test]
     fn a_line_of_prose_loses_its_markdown_and_keeps_its_emphasis() {
         use super::{Emph, parse_inline};
