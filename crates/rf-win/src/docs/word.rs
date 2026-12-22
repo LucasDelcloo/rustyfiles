@@ -1,5 +1,6 @@
 //! Word files (docx) as Markdown: headings, lists, tables, and the text of text boxes. How a paragraph reads is partly in the
-//! document's styles (`styles.xml`) and its list definitions (`numbering.xml`), so those are read too.
+//! document's styles (`styles.xml`) and its list definitions (`numbering.xml`), so those are read too. A picture is told by
+//! the file it is in (`part` reads it).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -65,6 +66,10 @@ struct Word {
     counts: HashMap<String, [Option<usize>; LEVELS]>,
     /// The lists that already have an item.
     begun: HashSet<String>,
+    /// The files in the document its pictures are in, by the name the text calls them.
+    rels: HashMap<String, String>,
+    /// The pictures in the cells of the table being read, which have no place in it: they come after it.
+    loose: Vec<String>,
 }
 
 /// What stands before a list item.
@@ -75,7 +80,7 @@ struct Item {
 }
 
 impl Word {
-    fn new(styles: Option<&str>, numbering: Option<&str>) -> Self {
+    fn new(styles: Option<&str>, numbering: Option<&str>, rels: Option<&str>) -> Self {
         let mut w = Word::default();
         // (either can be missing or damaged: the text is still worth showing)
         if let Some(doc) = styles.and_then(|x| roxmltree::Document::parse(x).ok()) {
@@ -94,6 +99,15 @@ impl Word {
                 let num = props.and_then(|p| child(p, "numPr")).and_then(|n| val(n, "numId")).map(str::to_string);
                 let heading = heading.or_else(outline).map(|l| l.clamp(1, 6));
                 w.styles.insert(id.to_string(), Style { based_on: val(s, "basedOn").map(str::to_string), heading, num });
+            }
+        }
+        if let Some(doc) = rels.and_then(|x| roxmltree::Document::parse(x).ok()) {
+            // (a picture that is only linked to is not asked for: a preview must not go to the internet for a file)
+            for r in doc.root_element().children().filter(|r| attr(*r, "TargetMode") != Some("External")) {
+                if let (Some(id), Some(to)) = (attr(r, "Id"), attr(r, "Target")) {
+                    let to = to.strip_prefix('/').map_or_else(|| format!("word/{to}"), str::to_string);
+                    w.rels.insert(id.to_string(), to);
+                }
             }
         }
         if let Some(doc) = numbering.and_then(|x| roxmltree::Document::parse(x).ok()) {
@@ -215,6 +229,8 @@ impl Word {
                     let mut text = Text::default();
                     runs(n, &mut text);
                     out.extend([label, text.plain.trim().to_string()].into_iter().filter(|t| !t.is_empty()));
+                    let pictures: Vec<_> = text.pictures.iter().filter_map(|(_, p)| self.picture(p)).collect();
+                    self.loose.extend(pictures);
                     for b in text.boxes {
                         self.cell(b, out);
                     }
@@ -226,13 +242,22 @@ impl Word {
         }
     }
 
+    /// A picture as a line of the text: its width and height in pixels, what is cropped off its left, top, right and bottom (in
+    /// 1/100000 of it), and the file in the document. In a comment, which no text of a document can be.
+    fn picture(&self, p: &Picture) -> Option<String> {
+        let file = self.rels.get(p.rel).filter(|f| !f.contains("--") && !f.contains('\n'))?;
+        let [l, t, r, b] = p.crop;
+        Some(format!("<!-- picture {} {} {l} {t} {r} {b} {file} -->", p.size.0, p.size.1))
+    }
+
     fn blocks(&mut self, parent: Node, out: &mut String) -> bool {
         for n in parent.children() {
             let ok = match n.tag_name().name() {
                 "p" => self.paragraph(n, out),
                 "tbl" => {
                     let rows = self.rows(n);
-                    push_block(out, &table(&rows))
+                    let loose = std::mem::take(&mut self.loose);
+                    push_block(out, &table(&rows)) && loose.iter().all(|p| push_block(out, p))
                 }
                 // content controls and the like wrap ordinary blocks
                 "sdt" | "sdtContent" | "customXml" | "smartTag" => self.blocks(n, out),
@@ -252,7 +277,10 @@ impl Word {
         runs(p, &mut text);
         // (an empty paragraph is not counted by Word when it is in no list, and shows its number when it is; here it is left out)
         let item = self.item(props, style);
-        let ok = match (style.and_then(|s| self.heading(s)), item) {
+        let (before, after): (Vec<_>, Vec<_>) = text.pictures.iter().partition(|(at, _)| text.plain[..*at].trim().is_empty());
+        let show = |out: &mut String, pics: Vec<&(usize, Picture)>| pics.iter().filter_map(|(_, p)| self.picture(p)).all(|p| push_block(out, &p));
+        let ok = show(out, before);
+        let ok = ok && match (style.and_then(|s| self.heading(s)), item) {
             _ if text.plain.trim().is_empty() => true,
             // (a heading carries no marks of its own, and is one line)
             (Some(l), item) => {
@@ -265,6 +293,7 @@ impl Word {
             }
             (None, None) => push_block(out, &text.para.finish()),
         };
+        let ok = ok && show(out, after);
         ok && text.boxes.into_iter().all(|b| self.blocks(b, out))
     }
 }
@@ -310,12 +339,23 @@ fn inside<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Vec<Node<'a, 'i>> {
     out
 }
 
-/// The text of a paragraph, with and without its marks, and the text boxes that hang on it.
+/// A picture in a paragraph.
+struct Picture<'a> {
+    /// What the text calls its file (see `Word::rels`).
+    rel: &'a str,
+    /// Its size on the page, in pixels of 1/96 inch.
+    size: (u32, u32),
+    crop: [u32; 4],
+}
+
+/// The text of a paragraph, with and without its marks, and the text boxes and pictures that hang on it.
 #[derive(Default)]
 struct Text<'a, 'i> {
     para: Para,
     plain: String,
     boxes: Vec<Node<'a, 'i>>,
+    /// With how much of `plain` stands before it.
+    pictures: Vec<(usize, Picture<'a>)>,
 }
 
 /// The runs of a paragraph, whatever wraps them (links, fields, tracked changes).
@@ -352,7 +392,21 @@ fn run<'a, 'i>(r: Node<'a, 'i>, out: &mut Text<'a, 'i>) {
     }
 }
 
-/// The text boxes in a drawing. Word writes one twice, as a drawing and for older versions: only the first is read.
+/// A `pic` of a drawing.
+fn picture<'a>(pic: Node<'a, '_>) -> Option<Picture<'a>> {
+    let rel = pic.descendants().find(|n| is(*n, "blip")).and_then(|b| attr(b, "embed"))?;
+    // (its own size; in a group that is in the group's measure, which is mostly the page's)
+    let ext = pic.descendants().find(|n| is(*n, "ext") && attr(*n, "cx").is_some())?;
+    // (914400 of its units are an inch)
+    let px = |name: &str| attr(ext, name).and_then(|v| v.parse::<u64>().ok()).map_or(0, |v| (v / 9525).min(4000) as u32);
+    let size = (px("cx"), px("cy"));
+    let cropped = pic.descendants().find(|n| is(*n, "srcRect"));
+    // (less than nothing is room around the picture)
+    let crop = ["l", "t", "r", "b"].map(|side| cropped.and_then(|c| attr(c, side)).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).clamp(0, 100_000) as u32);
+    (size.0 > 1 && size.1 > 1 && crop[0] + crop[2] < 100_000 && crop[1] + crop[3] < 100_000).then_some(Picture { rel, size, crop })
+}
+
+/// The text boxes and pictures in a drawing. Word writes a box twice, as a drawing and for older versions: only the first is read.
 fn boxes<'a, 'i>(n: Node<'a, 'i>, out: &mut Text<'a, 'i>) {
     if is(n, "AlternateContent") {
         if let Some(c) = child(n, "Choice").or_else(|| child(n, "Fallback")) {
@@ -360,6 +414,8 @@ fn boxes<'a, 'i>(n: Node<'a, 'i>, out: &mut Text<'a, 'i>) {
         }
     } else if is(n, "txbxContent") {
         out.boxes.push(n);
+    } else if is(n, "pic") {
+        out.pictures.extend(picture(n).map(|p| (out.plain.len(), p)));
     } else {
         n.children().for_each(|c| boxes(c, out));
     }
@@ -371,8 +427,9 @@ pub(super) fn docx(path: &Path) -> Result<String> {
     let doc = roxmltree::Document::parse(&xml).context(crate::tr::tr("Belge okunamadı"))?;
     let Some(body) = doc.descendants().find(|n| is(*n, "body")) else { bail!(crate::tr::tr("Belgede metin bulunamadı")) };
     let (styles, numbering) = (zip_text(&mut zip, "word/styles.xml"), zip_text(&mut zip, "word/numbering.xml"));
+    let rels = zip_text(&mut zip, "word/_rels/document.xml.rels");
     let mut out = String::new();
-    Word::new(styles.as_deref(), numbering.as_deref()).blocks(body, &mut out);
+    Word::new(styles.as_deref(), numbering.as_deref(), rels.as_deref()).blocks(body, &mut out);
     Ok(end(out))
 }
 
@@ -466,5 +523,36 @@ mod tests {
 <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Street 1</w:t><w:br/><w:t>Town</w:t></w:r></w:p>"#
         );
         assert_eq!(md("box.docx", &body, "", ""), "beside\n\nin the box\n\nnew\u{2011}~~gone~~\n\n**Street 1**  \n**Town**\n\n");
+    }
+
+    /// A picture is told by where it is in the file, as large as it stands on the page and with what is cropped off it; it is read
+    /// from there. One that is only linked to is not asked for: a preview must not go to the internet for a file.
+    #[test]
+    fn pictures_are_told_in_their_place() {
+        let pic = |id: &str, w: u32, crop: &str| {
+            format!(
+                r#"<w:drawing><wp:inline><wp:extent cx="{0}" cy="952500"/><a:graphic><pic:pic><pic:blipFill><a:blip r:embed="{id}"/>{crop}</pic:blipFill><pic:spPr><a:xfrm><a:ext cx="{0}" cy="952500"/></a:xfrm></pic:spPr></pic:pic></a:graphic></wp:inline></w:drawing>"#,
+                w * 9525
+            )
+        };
+        let linked = r#"<w:drawing><wp:inline><wp:extent cx="952500" cy="952500"/><pic:pic><a:blip r:link="r3"/></pic:pic><pic:pic><a:blip r:embed="r3"/></pic:pic></wp:inline></w:drawing>"#;
+        let doc = format!(
+            r#"<w:document xmlns:w="w" xmlns:a="a" xmlns:pic="p" xmlns:r="r" xmlns:wp="wp"><w:body>
+<w:p><w:r>{}</w:r><w:r><w:t>caption</w:t></w:r><w:r>{}</w:r></w:p>
+<w:tbl><w:tr><w:tc><w:p><w:r>{}</w:r><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r>{linked}</w:r></w:p></w:body></w:document>"#,
+            pic("r1", 200, ""),
+            pic("r2", 50, r#"<a:srcRect l="25000" b="-5000" r="37800"/>"#),
+            pic("r1", 20, ""),
+        );
+        let rels = r#"<Relationships xmlns="x"><Relationship Id="r1" Target="media/image1.png"/><Relationship Id="r2" Target="/word/media/a photo.jpg"/><Relationship Id="r3" Target="http://example.com/x.png" TargetMode="External"/></Relationships>"#;
+        let p = tmp("pictures.docx");
+        zip_of(&p, &[("word/document.xml", &doc), ("word/_rels/document.xml.rels", rels), ("word/media/image1.png", "PNG!")]);
+        let Doc::Markdown(md) = read(&p, Kind::Docx, &|s| s.to_string()).unwrap() else { panic!() };
+        assert_eq!(
+            md,
+            "<!-- picture 200 100 0 0 0 0 word/media/image1.png -->\n\ncaption\n\n<!-- picture 50 100 25000 0 37800 0 word/media/a photo.jpg -->\n\n| cell |\n| --- |\n\n<!-- picture 20 100 0 0 0 0 word/media/image1.png -->\n\n"
+        );
+        assert_eq!(super::super::part(&p, "word/media/image1.png").as_deref(), Some(&b"PNG!"[..]));
+        assert_eq!(super::super::part(&p, "word/media/gone.png"), None);
     }
 }

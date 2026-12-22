@@ -283,12 +283,13 @@ fn is_table(e: &Entry) -> bool {
 /// had a small table of its own, 60 rows of 12 columns with long cells cut, that could not be searched, selected or zoomed; and the
 /// pane read only its first 400 lines, as of any text (the user: "why put a limit on it at all?"), where now it reads as much as
 /// DirectLook does (`csv::read_text`).
-fn table_or_office(id: &'static str, text: &SharedString, e: &Entry, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> AnyElement {
+#[allow(clippy::too_many_arguments)]
+fn table_or_office(id: &'static str, path: &Path, text: &SharedString, e: &Entry, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> AnyElement {
     if is_table(e) {
         let cut = e.size > crate::look::viewers::csv::READ_MAX as u64;
         crate::office_view::csv_view(id, text, &e.ext, cut, p, base_px, window, cx)
     } else {
-        crate::office_view::office_view(id, text, is_sheet(e), p, base_px, window, cx)
+        crate::office_view::office_view(id, path, text, is_sheet(e), p, base_px, window, cx)
     }
 }
 
@@ -486,7 +487,7 @@ impl Preview {
                     PreviewText::Markdown(doc) => doc.in_pane(d, window),
                     PreviewText::Plain(t) if !office => d.font_family("Cascadia Mono")
                         .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
-                    PreviewText::Plain(t) | PreviewText::Office(t) => d.child(table_or_office("ql-office", &t, &e, paper.as_ref().unwrap_or(&p), 14.0, window, cx)),
+                    PreviewText::Plain(t) | PreviewText::Office(t) => d.child(table_or_office("ql-office", &path, &t, &e, paper.as_ref().unwrap_or(&p), 14.0, window, cx)),
                 })
                 .into_any_element()
         } else {
@@ -1857,7 +1858,7 @@ impl Preview {
                             .border_1()
                             .border_color(p.border)
                             .when_some(paper.as_ref(), |d, lp| d.bg(lp.content_bg).border_color(lp.border).text_color(lp.text))
-                            .child(table_or_office("pv-office", text, &e, paper.as_ref().unwrap_or(&p), 12.0, window, cx)),
+                            .child(table_or_office("pv-office", &path, text, &e, paper.as_ref().unwrap_or(&p), 12.0, window, cx)),
                     );
                 } else {
                     col = col.child(

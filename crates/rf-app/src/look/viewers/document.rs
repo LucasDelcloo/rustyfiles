@@ -28,7 +28,8 @@ pub(super) enum Shown {
     /// The Markdown of a Word, Excel or PowerPoint file: drawn as the preview pane draws it (`office_view`), with its tables as
     /// grids, a workbook's sheets as tabs, a find box and the zoom. As a page here it was light text on black with the tables as
     /// text, unlike the pane (the user: "the old black unstructured version").
-    Office { md: SharedString, sheet: bool },
+    /// (`path`: the file, for the pictures of a Word text)
+    Office { path: std::path::PathBuf, md: SharedString, sheet: bool },
 }
 
 impl From<Markdown> for Shown {
@@ -62,10 +63,10 @@ impl Render for DocView {
         match &self.doc {
             Some(Err(e)) => div().size_full().p_4().text_color(p.danger).child(crate::i18n::td(e)).into_any_element(),
             Some(Ok(Shown::Page(text))) => text.in_pane(page, window).into_any_element(),
-            Some(Ok(Shown::Office { md, sheet })) => {
+            Some(Ok(Shown::Office { path, md, sheet })) => {
                 // the white page of the preview's setting too (`preview_office_light`)
                 let paper = crate::preview::Preview::office_palette(&p, cx).unwrap_or(p);
-                let ui = crate::office_view::office_view_entity("dl-office", md, *sheet, &paper, 14.0, window, cx);
+                let ui = crate::office_view::office_view_entity("dl-office", path, md, *sheet, &paper, 14.0, window, cx);
                 self.office_ui = Some(ui.clone());
                 div()
                     .size_full()
@@ -115,7 +116,7 @@ impl Viewer for DocumentViewer {
                 Doc::Html(html) => super::markdown::html_page_as_text(&html),
             };
             Ok(match office {
-                Some(sheet) => Shown::Office { md: source.into(), sheet },
+                Some(sheet) => Shown::Office { path, md: source.into(), sheet },
                 None => Shown::Page(Markdown::parse(&source, super::markdown::open_link)),
             })
         }));

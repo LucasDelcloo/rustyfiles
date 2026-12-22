@@ -101,6 +101,18 @@ fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>> {
     zip::ZipArchive::new(std::fs::File::open(path)?).context(crate::tr::tr("Belge açılamadı (zip değil)"))
 }
 
+/// A file inside a document, as `<!-- picture … -->` names it; None when it is not there or too large for a preview.
+pub fn part(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let mut zip = open_zip(path).ok()?;
+    let f = zip.by_name(name).ok().filter(|f| f.size() <= PART_MAX)?;
+    let mut bytes = Vec::new();
+    // (the size a file states need not be what it unpacks to)
+    f.take(PART_MAX).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+const PART_MAX: u64 = 64 << 20;
+
 // ---------------------------------------------------------------- Markdown writing
 
 /// Escapes what Markdown would read as markup.

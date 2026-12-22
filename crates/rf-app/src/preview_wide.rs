@@ -187,7 +187,7 @@ impl Preview {
                         PreviewText::Plain(t) if !office => d.font_family("Cascadia Mono").text_color(p.text_secondary)
                             .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
                         PreviewText::Plain(t) | PreviewText::Office(t) => d.child(div().flex_1().min_h_0().child(
-                            table_or_office("pv-wide-office", &t, &e, paper.as_ref().unwrap_or(&p), 12.0, window, cx),
+                            table_or_office("pv-wide-office", &path, &t, &e, paper.as_ref().unwrap_or(&p), 12.0, window, cx),
                         )),
                     })
                     .into_any_element(),

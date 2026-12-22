@@ -6,10 +6,12 @@
 //! with the buttons beside it, with Ctrl and the wheel (a touchpad's pinch arrives as that), or with Ctrl and + / - / 0.
 //!
 //! The view keeps its own scrolling: a workbook's sheet scrolls both ways at once (a touchpad can move it diagonally), and a Word
-//! text scrolls down, each of its tables sideways under a bar of its own. The caller gives it a box of a fixed height.
+//! text scrolls down, each of its tables sideways under a bar of its own. The pictures of a Word text are read from the file after it. The caller gives it a box of a fixed height.
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::*;
 use rf_ui::input::{InputEvent, InputState};
@@ -33,17 +35,25 @@ const PINCH_STEP: f32 = 0.12;
 const MAX_HITS: usize = 2000;
 /// A longer Office text than this is taken apart off the interface thread.
 const OFF_THREAD: usize = 256 << 10;
+/// The memory the pictures of one Word text may take together. They are kept at twice their size on the page (for zooming and sharp
+/// screens); a text with so many that this is not enough has them all, less sharp.
+const PICTURES_MAX: f32 = (128 << 20) as f32;
+/// The size of ordinary text in a Word file (11 pt) in pixels: pictures are drawn as much smaller as the text is.
+const WORD_PX: f32 = 14.67;
 
-/// The text of one Office file, drawn by an `OfficeView` kept under `id` (one per place it is shown), at `base_px` for 100 %.
-pub fn office_view(id: &'static str, text: &SharedString, sheet: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> AnyElement {
-    office_view_entity(id, text, sheet, p, base_px, window, cx).into_any_element()
+/// The text of one Office file (`file`, for its pictures), drawn by an `OfficeView` kept under `id` (one per place it is shown), at
+/// `base_px` for 100 %.
+#[allow(clippy::too_many_arguments)]
+pub fn office_view(id: &'static str, file: &Path, text: &SharedString, sheet: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> AnyElement {
+    office_view_entity(id, file, text, sheet, p, base_px, window, cx).into_any_element()
 }
 
 /// [`office_view`] as the view itself, for a window that has to know whether its find box has the keyboard
 /// ([`OfficeView::has_keys`]).
-pub(crate) fn office_view_entity(id: &'static str, text: &SharedString, sheet: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> Entity<OfficeView> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn office_view_entity(id: &'static str, file: &Path, text: &SharedString, sheet: bool, p: &Palette, base_px: f32, window: &mut Window, cx: &mut App) -> Entity<OfficeView> {
     let view = window.use_keyed_state(id, cx, |window, cx| OfficeView::new(id, window, cx));
-    view.update(cx, |v, cx| v.set(text, sheet, *p, base_px, cx));
+    view.update(cx, |v, cx| v.set(file, text, sheet, *p, base_px, cx));
     view
 }
 
@@ -120,6 +130,43 @@ struct Para {
 enum Piece {
     Para(Para),
     Table(Vec<Vec<String>>),
+    Picture(Picture),
+}
+
+/// A picture of a Word text, as `rf_win::docs` tells of it: the file in the document, its size on the page in pixels, and what is
+/// cropped off its left, top, right and bottom (in 1/100000).
+#[derive(Clone, Debug, PartialEq)]
+struct Picture {
+    part: String,
+    size: (f32, f32),
+    crop: [u32; 4],
+}
+
+/// Decodes a picture, `scale` times its size on the page (never larger than it is). None for a kind that is not
+/// decoded here, a drawing of Windows' own (EMF, WMF) mostly.
+fn decode_picture(bytes: &[u8], pic: &Picture, scale: f32) -> Option<Arc<RenderImage>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let (w, h) = (img.width() as u64, img.height() as u64);
+    let [l, t, r, b] = pic.crop.map(u64::from);
+    let part = |side: u64, from: u64, to: u64| ((side * from / 100_000) as u32, (side * (100_000 - from - to) / 100_000).max(1) as u32);
+    let ((x, cw), (y, ch)) = (part(w, l, r), part(h, t, b));
+    let img = if pic.crop == [0; 4] { img } else { img.crop_imm(x, y, cw, ch) };
+    let want = |side: f32, has: u32| ((side * scale).round() as u32).clamp(1, has.max(1));
+    let (tw, th) = (want(pic.size.0, img.width()), want(pic.size.1, img.height()));
+    let mut buf = if (tw, th) == (img.width(), img.height()) { img } else { img.resize_exact(tw, th, image::imageops::FilterType::Triangle) }.to_rgba8();
+    crate::icon_theme::to_bgra(buf.as_mut());
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+/// How much larger than on the page the pictures are kept: twice, or less when they are too many for [`PICTURES_MAX`].
+fn picture_scale<'a>(pics: impl Iterator<Item = &'a Picture>) -> f32 {
+    let once: f32 = pics.map(|p| p.size.0 * p.size.1 * 4.0).sum();
+    (PICTURES_MAX / once.max(1.0)).sqrt().min(2.0)
 }
 
 /// Where a match is: the sheet (0 for a Word text), the piece of the text, the row and column of a table cell (0 and 0 for a
@@ -188,6 +235,12 @@ pub struct OfficeView {
     /// For each sheet, the characters in the longest cell of each column (counted once, not at every frame)
     sheet_cols: Vec<Vec<usize>>,
     pieces: Vec<Piece>,
+    /// The file the text is of.
+    file: PathBuf,
+    /// Its pictures, by their piece, as far as they are read; None for one that cannot be shown.
+    pictures: HashMap<usize, Option<Arc<RenderImage>>>,
+    /// The pictures being read, one after the other.
+    reading: Option<Task<()>>,
     chosen: usize,
     zoom: usize,
     zoom_turn: f32,
@@ -228,6 +281,12 @@ impl OfficeView {
             // the box shows whether it has the keys
             InputEvent::Focus | InputEvent::Blur => cx.notify(),
         });
+        cx.on_release(|v: &mut Self, cx| {
+            for img in v.pictures.drain().filter_map(|(_, img)| img) {
+                cx.drop_image(img, None);
+            }
+        })
+        .detach();
         OfficeView {
             id,
             text: SharedString::default(),
@@ -239,6 +298,9 @@ impl OfficeView {
             sheets: Vec::new(),
             sheet_cols: Vec::new(),
             pieces: Vec::new(),
+            file: PathBuf::new(),
+            pictures: HashMap::new(),
+            reading: None,
             chosen: 0,
             zoom: ZOOM_100,
             zoom_turn: 0.0,
@@ -260,7 +322,7 @@ impl OfficeView {
     /// goes from file to file.
     /// A workbook's text is read whole now (16 MB, it was 500 rows a sheet): it is compared by where it is, not letter by letter, and a
     /// long one is taken apart off the interface thread, as a CSV file's.
-    fn set(&mut self, text: &SharedString, sheet: bool, p: Palette, base: f32, cx: &mut Context<Self>) {
+    fn set(&mut self, file: &Path, text: &SharedString, sheet: bool, p: Palette, base: f32, cx: &mut Context<Self>) {
         let look = self.sheet != sheet || self.base != base || self.p.content_bg != p.content_bg || self.p.text != p.text || self.p.accent != p.accent;
         self.p = p;
         self.base = base;
@@ -270,6 +332,8 @@ impl OfficeView {
         }
         if !same {
             self.text = text.clone();
+            self.file = file.to_path_buf();
+            self.forget_pictures(cx);
             self.sheet = sheet;
             self.csv = None;
             self.parse = None;
@@ -285,7 +349,7 @@ impl OfficeView {
             // (a short text at once: a file read in a moment would otherwise show an empty page for a frame)
             if text.len() <= OFF_THREAD {
                 let parts = parse(text);
-                self.show(parts);
+                self.show(parts, cx);
             } else {
                 self.sheets.clear();
                 self.sheet_cols.clear();
@@ -297,7 +361,7 @@ impl OfficeView {
                 self.parse = Some(cx.spawn(async move |this, cx| {
                     let parts = split.await;
                     let _ = this.update(cx, |v, cx| {
-                        v.show(parts);
+                        v.show(parts, cx);
                         cx.notify();
                     });
                 }));
@@ -307,13 +371,47 @@ impl OfficeView {
     }
 
     /// What [`OfficeView::set`] took apart, shown, and searched for what the find box holds.
-    fn show(&mut self, (sheets, cols, pieces): (Vec<OfficeSheet>, Vec<Vec<usize>>, Vec<Piece>)) {
+    fn show(&mut self, (sheets, cols, pieces): (Vec<OfficeSheet>, Vec<Vec<usize>>, Vec<Piece>), cx: &mut Context<Self>) {
         self.sheets = sheets;
         self.sheet_cols = cols;
         self.table_scrolls = pieces.iter().map(|_| ScrollHandle::default()).collect();
         self.pieces = pieces;
         self.search();
         self.at = 0;
+        self.read_pictures(cx);
+    }
+
+    /// Reads the pictures of the text one after the other, off the interface thread; each is drawn as it comes, in the room that was
+    /// kept for it.
+    fn read_pictures(&mut self, cx: &mut Context<Self>) {
+        let pics: Vec<(usize, Picture)> = self.pieces.iter().enumerate().filter_map(|(i, p)| if let Piece::Picture(pic) = p { Some((i, pic.clone())) } else { None }).collect();
+        if pics.is_empty() {
+            return;
+        }
+        let (file, scale) = (self.file.clone(), picture_scale(pics.iter().map(|(_, p)| p)));
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            for (i, pic) in pics {
+                let file = file.clone();
+                let img = cx.background_spawn(async move { decode_picture(&rf_win::docs::part(&file, &pic.part)?, &pic, scale) }).await;
+                let shown = this.update(cx, |v, cx| {
+                    v.pictures.insert(i, img);
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// The pictures of the text before go. Letting go of them is not enough: GPUI keeps them until `drop_image`, which misses a window
+    /// that is being drawn (see `image_cache::release_evicted`).
+    fn forget_pictures(&mut self, cx: &mut Context<Self>) {
+        self.reading = None;
+        let old: Vec<_> = self.pictures.drain().filter_map(|(_, img)| img).collect();
+        if !old.is_empty() {
+            cx.defer(move |cx| old.into_iter().for_each(|img| cx.drop_image(img, None)));
+        }
     }
 
     /// A CSV file's text to draw as one sheet (see [`csv_view`]). Its cells are split off the interface thread; the sheet is empty
@@ -331,6 +429,7 @@ impl OfficeView {
             self.text = SharedString::default();
             self.sheet = true;
             self.csv = Some((text.clone(), ext.to_string()));
+            self.forget_pictures(cx);
             self.sheets.clear();
             self.sheet_cols.clear();
             self.pieces.clear();
@@ -389,6 +488,7 @@ impl OfficeView {
         }
         for (i, piece) in self.pieces.iter().enumerate() {
             match piece {
+                Piece::Picture(_) => {}
                 Piece::Para(para) => add(&mut hits, 0, i, 0, 0, &para.text),
                 Piece::Table(rows) => {
                     for (r, row) in rows.iter().enumerate() {
@@ -808,6 +908,17 @@ impl OfficeView {
         let mut col = v_flex().id(rf_ui::text::DOCUMENT).w_full().gap(px(10. * z)).pr_3();
         for (i, piece) in self.pieces.iter().enumerate() {
             col = match piece {
+                Piece::Picture(pic) => {
+                    // (never wider than the text; its height follows, so the text does not move when the picture comes)
+                    let room = div().w(px(pic.size.0 * z * self.base / WORD_PX)).max_w_full().aspect_ratio(pic.size.0 / pic.size.1).flex_none();
+                    col.child(match self.pictures.get(&i) {
+                        Some(Some(image)) => room.child(img(image.clone()).size_full()),
+                        // (not read yet)
+                        None => room.rounded(theme::RADIUS_SM).bg(p.hover),
+                        // (a kind that is not shown here)
+                        Some(None) => room.rounded(theme::RADIUS_SM).border_1().border_color(p.border).flex().items_center().justify_center().child(Icon::new(L::Image).text_color(p.text_secondary)),
+                    })
+                }
                 Piece::Para(para) => {
                     n += 1;
                     let size = match &para.kind {
@@ -1184,7 +1295,17 @@ fn parse_inline(s: &str) -> (String, Vec<(Range<usize>, Emph)>) {
     (out, runs)
 }
 
-/// A Word or PowerPoint text as paragraphs and tables.
+/// `<!-- picture width height left top right bottom file -->` (`rf_win::docs::word`).
+fn picture_line(line: &str) -> Option<Picture> {
+    let mut parts = line.strip_prefix("<!-- picture ")?.strip_suffix(" -->")?.splitn(7, ' ');
+    let mut number = || parts.next()?.parse::<u32>().ok();
+    let size = (number()? as f32, number()? as f32);
+    let crop = [number()?, number()?, number()?, number()?];
+    let part = parts.next()?.to_string();
+    (size.0 >= 1.0 && size.1 >= 1.0).then_some(Picture { part, size, crop })
+}
+
+/// A Word or PowerPoint text as paragraphs, tables and pictures.
 fn office_pieces(md: &str) -> Vec<Piece> {
     let mut out = Vec::new();
     for block in office_blocks(md) {
@@ -1192,6 +1313,10 @@ fn office_pieces(md: &str) -> Vec<Piece> {
             OfficeBlock::Text(text) => {
                 for raw in text.lines().filter(|l| !l.trim().is_empty()) {
                     let line = raw.trim();
+                    if let Some(pic) = picture_line(line) {
+                        out.push(Piece::Picture(pic));
+                        continue;
+                    }
                     let hashes = line.chars().take_while(|&c| c == '#').count();
                     let (kind, rest) = if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
                         (ParaKind::Heading(hashes), &line[hashes + 1..])
@@ -1377,11 +1502,41 @@ mod tests {
     /// A Word line loses its Markdown: escapes, and the stars and tildes of bold, italic and struck-through text, whose stretches
     /// are kept (they are drawn, and copying gives the plain text).
     #[test]
+    fn a_picture_has_its_file_its_size_and_what_is_cropped_off() {
+        use super::{Piece, office_pieces};
+        let pieces = office_pieces("text\n\n<!-- picture 50 100 25000 0 37800 0 word/media/a photo.jpg -->\n\n\\<!-- picture 1 1 0 0 0 0 x -->\n");
+        let Piece::Picture(pic) = &pieces[1] else { panic!() };
+        assert_eq!(*pic, super::Picture { part: "word/media/a photo.jpg".into(), size: (50.0, 100.0), crop: [25000, 0, 37800, 0] });
+        assert!(matches!(&pieces[2], Piece::Para(p) if p.text.starts_with("<!-- picture")), "what a text says is no picture");
+    }
+
+    #[test]
+    fn a_picture_is_cropped_and_kept_small() {
+        // left half red, right half blue
+        let img = image::RgbaImage::from_fn(400, 100, |x, _| if x < 200 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) });
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let pic = super::Picture { part: String::new(), size: (50.0, 25.0), crop: [50_000, 0, 0, 0] };
+        let shown = super::decode_picture(png.get_ref(), &pic, 2.0).unwrap();
+        assert_eq!((shown.size(0).width.0, shown.size(0).height.0), (100, 50));
+        assert_eq!(&shown.as_bytes(0).unwrap()[..4], [255, 0, 0, 255], "the right half, blue, as GPUI wants it: blue first");
+        assert!(super::decode_picture(b"an EMF drawing", &pic, 2.0).is_none());
+    }
+
+    #[test]
+    fn many_pictures_are_kept_smaller() {
+        let page = super::Picture { part: String::new(), size: (600.0, 800.0), crop: [0; 4] };
+        assert_eq!(super::picture_scale([&page].into_iter()), 2.0);
+        let many = super::picture_scale(std::iter::repeat_n(&page, 1000));
+        assert!((many * many * 600.0 * 800.0 * 4.0 * 1000.0 - super::PICTURES_MAX).abs() < 1000.0, "{many}");
+    }
+
+    #[test]
     fn list_items_keep_their_level_and_number() {
         use super::{ParaKind, Piece, office_pieces};
         let of = |md: &str| match office_pieces(md).remove(0) {
             Piece::Para(p) => (p.kind, p.text),
-            Piece::Table(_) => panic!(),
+            _ => panic!(),
         };
         assert_eq!(of("- point"), (ParaKind::Item(0, String::new()), "point".into()));
         assert_eq!(of("      - <!-- 2.a) --> **bold**"), (ParaKind::Item(2, "2.a)".into()), "bold".into()));
