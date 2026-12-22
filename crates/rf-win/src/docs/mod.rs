@@ -5,8 +5,10 @@
 //! page layout. Pure parsing, off the UI thread.
 
 pub mod binary;
+mod numfmt;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -518,10 +520,60 @@ const XLSX_XML_MAX: usize = 256 << 20;
 const SHEET_ROWS: usize = 1_048_576;
 const SHEET_COLS: usize = 16_384;
 
+/// How the cells of a workbook write their numbers: a cell names a style (`s`), and the style a number format.
+struct Formats {
+    locale: numfmt::Locale,
+    formats: Vec<numfmt::Format>,
+    /// For each style, its place in `formats`
+    of_style: Vec<usize>,
+    /// The workbook counts its days from 1904 (once the default of Excel for the Mac)
+    d1904: bool,
+}
+
+impl Formats {
+    /// `styles`: the text of `xl/styles.xml`. Without one that can be read, every number is written plain.
+    fn new(styles: Option<&str>, d1904: bool) -> Formats {
+        let locale = numfmt::Locale::user();
+        let (mut formats, mut of_style) = (Vec::new(), Vec::new());
+        if let Some(doc) = styles.and_then(|xml| roxmltree::Document::parse(xml).ok()) {
+            let codes: HashMap<u32, &str> = doc
+                .descendants()
+                .filter(|n| n.tag_name().name() == "numFmt")
+                .filter_map(|n| Some((attr(n, "numFmtId")?.parse().ok()?, attr(n, "formatCode")?)))
+                .collect();
+            // (thousands of styles share a few formats: each is taken apart once)
+            let mut known: HashMap<u32, usize> = HashMap::new();
+            for xf in doc.descendants().filter(|n| n.tag_name().name() == "cellXfs").flat_map(|n| n.children()).filter(|n| n.tag_name().name() == "xf") {
+                let id = attr(xf, "numFmtId").and_then(|id| id.parse().ok()).unwrap_or(0);
+                of_style.push(*known.entry(id).or_insert_with(|| {
+                    formats.push(match codes.get(&id) {
+                        Some(code) => numfmt::Format::new(code, &locale),
+                        None => numfmt::Format::builtin(id, &locale),
+                    });
+                    formats.len() - 1
+                }));
+            }
+        }
+        // (last, for a cell whose style is not there)
+        formats.push(numfmt::Format::builtin(0, &locale));
+        Formats { locale, formats, of_style, d1904 }
+    }
+
+    /// A cell's number (`raw` as the file has it) as Excel shows it; anything else in its place stays as it is.
+    fn show(&self, raw: &str, style: Option<&str>) -> String {
+        let Ok(v) = raw.parse::<f64>() else { return raw.to_string() };
+        if !v.is_finite() {
+            return raw.to_string();
+        }
+        let i = style.and_then(|s| s.parse::<usize>().ok()).and_then(|s| self.of_style.get(s)).copied().unwrap_or(self.formats.len() - 1);
+        self.formats[i].show(v, self.d1904, &self.locale)
+    }
+}
+
 /// The rows of one sheet, and whether it was cut. `budget` is how much of the preview's text it may take: a row's text, and the
 /// separators of every column (`docs::table` gives each row as many as its widest), so one cell far to the right in a long sheet
 /// cannot make it gigabytes.
-fn xlsx_sheet(xml: &str, shared: &[String], budget: usize) -> Result<(Vec<Vec<String>>, bool)> {
+fn xlsx_sheet(xml: &str, shared: &[String], formats: &Formats, budget: usize) -> Result<(Vec<Vec<String>>, bool)> {
     let doc = roxmltree::Document::parse(xml).context(crate::tr::tr("Sayfa okunamadı"))?;
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut cut = false;
@@ -548,6 +600,7 @@ fn xlsx_sheet(xml: &str, shared: &[String], budget: usize) -> Result<(Vec<Vec<St
                 Some("s") => raw.parse::<usize>().ok().and_then(|i| shared.get(i)).map_or(Cow::Borrowed(""), |s| Cow::Borrowed(s.as_str())),
                 Some("inlineStr") => c.descendants().filter(|t| t.tag_name().name() == "t").filter_map(|t| t.text()).collect::<String>().into(),
                 Some("b") => Cow::Borrowed(if raw == "1" { "TRUE" } else { "FALSE" }),
+                None | Some("n") => formats.show(raw, attr(c, "s")).into(),
                 _ => Cow::Borrowed(raw),
             };
             // (a cell with only a format has no text: it does not widen its row, nor every row with it)
@@ -591,7 +644,12 @@ fn xlsx(path: &Path) -> Result<String> {
         }
         None => Vec::new(),
     };
-    let names: Vec<String> = zip_text(&mut zip, "xl/workbook.xml")
+    let book = zip_text(&mut zip, "xl/workbook.xml");
+    let d1904 = book.as_deref().and_then(|xml| roxmltree::Document::parse(xml).ok()).is_some_and(|doc| {
+        doc.descendants().find(|n| n.tag_name().name() == "workbookPr").and_then(|n| attr(n, "date1904")).is_some_and(|v| matches!(v, "1" | "true"))
+    });
+    let formats = Formats::new(zip_text(&mut zip, "xl/styles.xml").as_deref(), d1904);
+    let names: Vec<String> = book
         .and_then(|xml| {
             let doc = roxmltree::Document::parse(&xml).ok()?;
             Some(doc.descendants().filter(|n| n.tag_name().name() == "sheet").filter_map(|s| attr(s, "name").map(str::to_string)).collect())
@@ -610,7 +668,7 @@ fn xlsx(path: &Path) -> Result<String> {
             break;
         }
         out.push_str(&head);
-        let (rows, cut) = xlsx_sheet(&xml, &shared, XLSX_OUT_MAX.saturating_sub(out.len()))?;
+        let (rows, cut) = xlsx_sheet(&xml, &shared, &formats, XLSX_OUT_MAX.saturating_sub(out.len()))?;
         let t = table(&rows);
         if !t.is_empty() {
             out.push_str(t.trim_end_matches('\n'));
@@ -956,7 +1014,7 @@ mod tests {
         );
         let Doc::Markdown(md) = read(&p, Kind::Xlsx, &|s| s.to_string()).unwrap() else { panic!() };
         // (C2 with B2 empty: the cell stays in its column)
-        assert_eq!(md, "## Satış\n\n| Ürün | Fiyat |  |\n| --- | --- | --- |\n| Elma |  | 12.5 |\n\n");
+        assert_eq!(md.replace(&numfmt::Locale::user().decimal, "."), "## Satış\n\n| Ürün | Fiyat |  |\n| --- | --- | --- |\n| Elma |  | 12.5 |\n\n");
         assert_eq!(column_of("A1"), 0);
         assert_eq!(column_of("AB7"), 27);
 
@@ -967,12 +1025,34 @@ mod tests {
         assert_eq!(md, "## 1. Giriş\n\n- ilk madde\n\n## 2. Sonuç\n\n- son\n\n");
     }
 
+    /// A cell's number is written with its format, as Excel shows it: a date was its day number, 25% was 0.25.
+    #[test]
+    fn a_sheets_numbers_have_their_formats() {
+        let p = tmp("formats.xlsx");
+        zip_of(
+            &p,
+            &[
+                ("xl/workbook.xml", r#"<workbook xmlns="x"><workbookPr date1904="0"/><sheets><sheet name="A" sheetId="1"/></sheets></workbook>"#),
+                (
+                    "xl/styles.xml",
+                    r##"<styleSheet xmlns="x"><numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy\-mm\-dd"/></numFmts><cellStyleXfs><xf numFmtId="9"/></cellStyleXfs><cellXfs><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="9"/></cellXfs></styleSheet>"##,
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    r#"<worksheet xmlns="x"><sheetData><row r="1"><c r="A1" s="1"><v>46378</v></c><c r="B1" s="2"><v>0.25</v></c><c r="C1"><v>12</v></c><c r="D1" s="1" t="str"><v>7</v></c><c r="E1" s="99"><v>3</v></c><c r="F1" s="1" t="e"><v>#N/A</v></c></row></sheetData></worksheet>"#,
+                ),
+            ],
+        );
+        let Doc::Markdown(md) = read(&p, Kind::Xlsx, &|s| s.to_string()).unwrap() else { panic!() };
+        assert!(md.contains("| 2026-12-22 | 25% | 12 | 7 | 3 | \\#N/A |"), "{md}");
+    }
+
     /// The empty rows between a sheet's rows with text stay, so each row keeps its place (the preview numbers the rows as Excel
     /// does); an empty row after the last one with text does not.
     #[test]
     fn a_sheet_keeps_its_empty_rows_between_others() {
         let xml = r#"<worksheet xmlns="x"><sheetData><row r="2"><c r="A2"><v>1</v></c></row><row r="3"><c r="A3" s="1"/></row><row r="5"><c r="B5"><v>2</v></c></row><row r="9"><c r="A9" s="1"/></row></sheetData></worksheet>"#;
-        let (rows, cut) = super::xlsx_sheet(xml, &[], super::XLSX_OUT_MAX).unwrap();
+        let (rows, cut) = super::xlsx_sheet(xml, &[], &super::Formats::new(None, false), super::XLSX_OUT_MAX).unwrap();
         assert!(!cut);
         let empty: Vec<String> = Vec::new();
         assert_eq!(rows, vec![empty.clone(), vec!["1".to_string()], empty.clone(), empty, vec![String::new(), "2".to_string()]]);
@@ -993,16 +1073,16 @@ mod tests {
             xml.push_str("</sheetData></worksheet>");
             xml
         };
-        let (got, cut) = super::xlsx_sheet(&rows(5000, false), &[], super::XLSX_OUT_MAX).unwrap();
+        let (got, cut) = super::xlsx_sheet(&rows(5000, false), &[], &super::Formats::new(None, false), super::XLSX_OUT_MAX).unwrap();
         assert!(!cut);
         assert_eq!(got.len(), 5000);
         assert_eq!(got[4999], vec!["5000".to_string()]);
         // 5000 rows as wide as column XFD (16,384) would be some 245 MB of text
-        let (got, cut) = super::xlsx_sheet(&rows(5000, true), &[], super::XLSX_OUT_MAX).unwrap();
+        let (got, cut) = super::xlsx_sheet(&rows(5000, true), &[], &super::Formats::new(None, false), super::XLSX_OUT_MAX).unwrap();
         assert!(cut);
         assert_eq!(got.len(), 5000);
         // and a small budget stops early
-        let (got, cut) = super::xlsx_sheet(&rows(5000, false), &[], 1000).unwrap();
+        let (got, cut) = super::xlsx_sheet(&rows(5000, false), &[], &super::Formats::new(None, false), 1000).unwrap();
         assert!(cut);
         assert!(!got.is_empty() && got.len() < 200);
     }
@@ -1013,7 +1093,7 @@ mod tests {
     fn a_row_of_long_texts_is_cut_where_the_room_ends() {
         let cells: String = (0..5000).map(|_| r#"<c t="s"><v>0</v></c>"#).collect();
         let xml = format!(r#"<worksheet xmlns="x"><sheetData><row r="1">{cells}</row><row r="2"><c><v>2</v></c></row></sheetData></worksheet>"#);
-        let (got, cut) = super::xlsx_sheet(&xml, &["x".repeat(10_000)], 100_000).unwrap();
+        let (got, cut) = super::xlsx_sheet(&xml, &["x".repeat(10_000)], &super::Formats::new(None, false), 100_000).unwrap();
         assert!(cut);
         assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), [9]);
     }
