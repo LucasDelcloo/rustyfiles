@@ -570,10 +570,21 @@ impl Formats {
     }
 }
 
-/// The rows of one sheet, and whether it was cut. `budget` is how much of the preview's text it may take: a row's text, and the
+/// The rows and columns frozen in Excel (0 for none): those that stay in view when the sheet scrolls.
+fn xlsx_frozen(doc: &roxmltree::Document) -> (usize, usize) {
+    let Some(pane) = doc.descendants().take_while(|n| n.tag_name().name() != "sheetData").find(|n| n.tag_name().name() == "pane") else { return (0, 0) };
+    // (a split that is not frozen is measured in points)
+    if !matches!(attr(pane, "state"), Some("frozen" | "frozenSplit")) {
+        return (0, 0);
+    }
+    let count = |name: &str| attr(pane, name).and_then(|v| v.parse::<f64>().ok()).map_or(0, |v| v as usize);
+    (count("ySplit").min(SHEET_ROWS), count("xSplit").min(SHEET_COLS))
+}
+
+/// The rows of one sheet, whether it was cut, and its frozen rows and columns. `budget` is how much of the preview's text it may take: a row's text, and the
 /// separators of every column (`docs::table` gives each row as many as its widest), so one cell far to the right in a long sheet
 /// cannot make it gigabytes.
-fn xlsx_sheet(xml: &str, shared: &[String], formats: &Formats, budget: usize) -> Result<(Vec<Vec<String>>, bool)> {
+fn xlsx_sheet(xml: &str, shared: &[String], formats: &Formats, budget: usize) -> Result<(Vec<Vec<String>>, bool, (usize, usize))> {
     let doc = roxmltree::Document::parse(xml).context(crate::tr::tr("Sayfa okunamadı"))?;
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut cut = false;
@@ -625,7 +636,7 @@ fn xlsx_sheet(xml: &str, shared: &[String], formats: &Formats, budget: usize) ->
             rows.push(cells);
         }
     }
-    Ok((rows, cut))
+    Ok((rows, cut, xlsx_frozen(&doc)))
 }
 
 fn xlsx(path: &Path) -> Result<String> {
@@ -668,9 +679,13 @@ fn xlsx(path: &Path) -> Result<String> {
             break;
         }
         out.push_str(&head);
-        let (rows, cut) = xlsx_sheet(&xml, &shared, &formats, XLSX_OUT_MAX.saturating_sub(out.len()))?;
+        let (rows, cut, frozen) = xlsx_sheet(&xml, &shared, &formats, XLSX_OUT_MAX.saturating_sub(out.len()))?;
         let t = table(&rows);
         if !t.is_empty() {
+            // (a comment, which no text of a file can be: a `<` of its own is escaped)
+            if frozen != (0, 0) {
+                out.push_str(&format!("<!-- frozen {} {} -->\n\n", frozen.0, frozen.1));
+            }
             out.push_str(t.trim_end_matches('\n'));
             out.push_str("\n\n");
         }
@@ -1047,12 +1062,28 @@ mod tests {
         assert!(md.contains("| 2026-12-22 | 25% | 12 | 7 | 3 | \\#N/A |"), "{md}");
     }
 
+    /// The rows and columns frozen in Excel go along, for the preview to keep in view.
+    #[test]
+    fn a_sheets_frozen_panes_are_told() {
+        let sheet = |pane: &str| format!(r#"<worksheet xmlns="x"><sheetViews><sheetView>{pane}</sheetView></sheetViews><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#);
+        let read_with = |name: &str, pane: &str| {
+            let p = tmp(name);
+            zip_of(&p, &[("xl/worksheets/sheet1.xml", &sheet(pane))]);
+            let Doc::Markdown(md) = read(&p, Kind::Xlsx, &|s| s.to_string()).unwrap() else { panic!() };
+            md
+        };
+        assert_eq!(read_with("frozen.xlsx", r#"<pane xSplit="1" ySplit="2" topLeftCell="B3" state="frozen"/>"#), "## 1\n\n<!-- frozen 2 1 -->\n\n| 1 |\n| --- |\n\n");
+        assert_eq!(read_with("frozen-row.xlsx", r#"<pane ySplit="1" topLeftCell="A2" state="frozen"/>"#), "## 1\n\n<!-- frozen 1 0 -->\n\n| 1 |\n| --- |\n\n");
+        // (a split that is not frozen is measured in points, and scrolls)
+        assert_eq!(read_with("split.xlsx", r#"<pane xSplit="1200" ySplit="900"/>"#), "## 1\n\n| 1 |\n| --- |\n\n");
+    }
+
     /// The empty rows between a sheet's rows with text stay, so each row keeps its place (the preview numbers the rows as Excel
     /// does); an empty row after the last one with text does not.
     #[test]
     fn a_sheet_keeps_its_empty_rows_between_others() {
         let xml = r#"<worksheet xmlns="x"><sheetData><row r="2"><c r="A2"><v>1</v></c></row><row r="3"><c r="A3" s="1"/></row><row r="5"><c r="B5"><v>2</v></c></row><row r="9"><c r="A9" s="1"/></row></sheetData></worksheet>"#;
-        let (rows, cut) = super::xlsx_sheet(xml, &[], &super::Formats::new(None, false), super::XLSX_OUT_MAX).unwrap();
+        let (rows, cut, _) = super::xlsx_sheet(xml, &[], &super::Formats::new(None, false), super::XLSX_OUT_MAX).unwrap();
         assert!(!cut);
         let empty: Vec<String> = Vec::new();
         assert_eq!(rows, vec![empty.clone(), vec!["1".to_string()], empty.clone(), empty, vec![String::new(), "2".to_string()]]);
@@ -1073,16 +1104,16 @@ mod tests {
             xml.push_str("</sheetData></worksheet>");
             xml
         };
-        let (got, cut) = super::xlsx_sheet(&rows(5000, false), &[], &super::Formats::new(None, false), super::XLSX_OUT_MAX).unwrap();
+        let (got, cut, _) = super::xlsx_sheet(&rows(5000, false), &[], &super::Formats::new(None, false), super::XLSX_OUT_MAX).unwrap();
         assert!(!cut);
         assert_eq!(got.len(), 5000);
         assert_eq!(got[4999], vec!["5000".to_string()]);
         // 5000 rows as wide as column XFD (16,384) would be some 245 MB of text
-        let (got, cut) = super::xlsx_sheet(&rows(5000, true), &[], &super::Formats::new(None, false), super::XLSX_OUT_MAX).unwrap();
+        let (got, cut, _) = super::xlsx_sheet(&rows(5000, true), &[], &super::Formats::new(None, false), super::XLSX_OUT_MAX).unwrap();
         assert!(cut);
         assert_eq!(got.len(), 5000);
         // and a small budget stops early
-        let (got, cut) = super::xlsx_sheet(&rows(5000, false), &[], &super::Formats::new(None, false), 1000).unwrap();
+        let (got, cut, _) = super::xlsx_sheet(&rows(5000, false), &[], &super::Formats::new(None, false), 1000).unwrap();
         assert!(cut);
         assert!(!got.is_empty() && got.len() < 200);
     }
@@ -1093,7 +1124,7 @@ mod tests {
     fn a_row_of_long_texts_is_cut_where_the_room_ends() {
         let cells: String = (0..5000).map(|_| r#"<c t="s"><v>0</v></c>"#).collect();
         let xml = format!(r#"<worksheet xmlns="x"><sheetData><row r="1">{cells}</row><row r="2"><c><v>2</v></c></row></sheetData></worksheet>"#);
-        let (got, cut) = super::xlsx_sheet(&xml, &["x".repeat(10_000)], &super::Formats::new(None, false), 100_000).unwrap();
+        let (got, cut, _) = super::xlsx_sheet(&xml, &["x".repeat(10_000)], &super::Formats::new(None, false), 100_000).unwrap();
         assert!(cut);
         assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), [9]);
     }

@@ -79,7 +79,7 @@ pub(crate) fn csv_sheet(text: &str, sep: char, cut: bool) -> OfficeSheet {
     let (rows, more, wide) = crate::look::viewers::csv::parse(text.trim_start_matches('\u{feff}'), sep, CSV_ROWS, CSV_COLS);
     let one_line = |f: String| if f.contains(['\n', '\r']) { f.replace("\r\n", " ").replace(['\n', '\r'], " ") } else { f };
     let rows = rows.into_iter().map(|r| r.into_iter().map(one_line).collect()).collect();
-    OfficeSheet { name: String::new(), rows, cut: cut || more > 0 || wide }
+    OfficeSheet { name: String::new(), rows, cut: cut || more > 0 || wide, frozen: (1, 0) }
 }
 
 /// One sheet of a workbook read by rustyfiles: its name (from the `## name` heading `rf_win::docs` writes over it), its rows, and
@@ -89,6 +89,8 @@ pub(crate) struct OfficeSheet {
     pub name: String,
     pub rows: Vec<Vec<String>>,
     pub cut: bool,
+    /// The rows and columns that stay in view when it scrolls
+    pub frozen: (usize, usize),
 }
 
 /// Bold, italic and struck-through stretches of a paragraph (the `**`, `*` and `~~` of `rf_win::docs`).
@@ -130,6 +132,46 @@ struct Hit {
     range: Range<usize>,
 }
 
+/// Room along the right and the bottom edge of a sheet for its two bars.
+const BAR: f32 = 12.0;
+
+/// What stands still around the cells of a sheet that scroll: the row numbers (`numbers` wide), the column letters (`letters` high),
+/// and the frozen rows and columns with the room they take (0 without any).
+#[derive(Clone, Copy)]
+struct Frame {
+    numbers: f32,
+    letters: f32,
+    rows: usize,
+    cols: usize,
+    rows_h: f32,
+    cols_w: f32,
+}
+
+/// Where a match can be scrolled into view: past what stands still on the left and at the top, and not along a side its cell is
+/// frozen on.
+#[derive(Clone, Copy)]
+struct Reveal {
+    left: f32,
+    top: f32,
+    x: bool,
+    y: bool,
+}
+
+impl Reveal {
+    const ALL: Reveal = Reveal { left: 0.0, top: 0.0, x: true, y: true };
+}
+
+/// The part of a sheet one grid draws: the frozen rows and columns are grids of their own, beside the one that scrolls.
+struct Part {
+    rows: Range<usize>,
+    cols: Range<usize>,
+    /// Of `rows`, those in view; the others are left as empty room
+    shown: Range<usize>,
+    /// Of `cols`, the same ([`cols_in_view`])
+    across: Range<usize>,
+    reveal: Reveal,
+}
+
 pub struct OfficeView {
     id: &'static str,
     /// The Markdown drawn (the same text, not merely equal: it is compared at every frame, and a workbook's can be megabytes).
@@ -159,6 +201,8 @@ pub struct OfficeView {
     moves: u64,
     scroll: ScrollHandle,
     table_scrolls: Vec<ScrollHandle>,
+    /// Drawn again once its box has a size: how many frozen rows fit depends on it.
+    sized: bool,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -205,6 +249,7 @@ impl OfficeView {
             moves: 0,
             scroll: ScrollHandle::default(),
             table_scrolls: Vec::new(),
+            sized: false,
             focus: cx.focus_handle(),
             _subs: vec![sub],
         }
@@ -374,21 +419,25 @@ impl OfficeView {
                 self.scroll.set_offset(point(px(0.), px(0.)));
             }
             // a sheet draws only the rows in view: the match's row is scrolled in first, so its cell is there to show the match
-            if self.sheet {
-                let (h, top) = (self.sheet_row_h(), hit.row as f32 * self.sheet_row_h());
-                let view = f32::from(self.scroll.bounds().size.height).max(h);
+            if let Some((sheet, chars)) = self.sheets.get(hit.sheet).zip(self.sheet_cols.get(hit.sheet)).filter(|_| self.sheet) {
+                let widths = self.col_widths(chars);
+                let (h, f) = (self.sheet_row_h(), self.frame(sheet, &widths));
                 let mut off = self.scroll.offset();
-                let y = -f32::from(off.y);
-                if top < y || top + h > y + view {
-                    off.y = px(-(top - (view - h) / 2.0).max(0.0));
-                    self.scroll.set_offset(off);
+                // (a frozen row is always in view)
+                if hit.row >= f.rows {
+                    let top = (hit.row - f.rows) as f32 * h;
+                    let view = (self.view().1 - f.letters - f.rows_h - BAR).max(h);
+                    let y = -f32::from(off.y);
+                    if top < y || top + h > y + view {
+                        off.y = px(-(top - (view - h) / 2.0).max(0.0));
+                        self.scroll.set_offset(off);
+                    }
                 }
                 // and so is its column, in a sheet too wide to have them all drawn
-                if let Some(chars) = self.sheet_cols.get(hit.sheet) {
-                    let widths = self.col_widths(chars);
-                    let view = f32::from(self.scroll.bounds().size.width);
-                    if !cols_in_view(&widths, -f32::from(off.x), view).contains(&hit.col) {
-                        let left = widths.iter().take(hit.col).sum::<f32>();
+                if hit.col >= f.cols {
+                    let view = self.view().0 - f.numbers - f.cols_w - BAR;
+                    if !cols_in_view(&widths[f.cols..], -f32::from(off.x), view).contains(&(hit.col - f.cols)) {
+                        let left = widths[f.cols..hit.col].iter().sum::<f32>();
                         off.x = px(-(left - view / 3.0).max(0.0));
                         self.scroll.set_offset(off);
                     }
@@ -400,18 +449,34 @@ impl OfficeView {
     }
 
     fn zoom_by(&mut self, steps: isize, cx: &mut Context<Self>) {
-        let z = (self.zoom as isize + steps).clamp(0, ZOOMS.len() as isize - 1) as usize;
-        if z != self.zoom {
-            self.zoom = z;
-            cx.notify();
-        }
+        self.zoom_to((self.zoom as isize + steps).clamp(0, ZOOMS.len() as isize - 1) as usize, cx);
     }
 
     fn zoom_reset(&mut self, cx: &mut Context<Self>) {
-        if self.zoom != ZOOM_100 {
-            self.zoom = ZOOM_100;
-            cx.notify();
+        self.zoom_to(ZOOM_100, cx);
+    }
+
+    /// To a zoom step, with the middle of the view kept in place.
+    fn zoom_to(&mut self, zoom: usize, cx: &mut Context<Self>) {
+        if zoom == self.zoom {
+            return;
         }
+        // what stands still over the left and the top of a sheet, and the height of its rows (a Word text has neither)
+        let still = |v: &Self| {
+            v.sheets.get(v.chosen).zip(v.sheet_cols.get(v.chosen)).filter(|_| v.sheet).map_or((0.0, 0.0, ZOOMS[v.zoom]), |(sheet, chars)| {
+                let f = v.frame(sheet, &v.col_widths(chars));
+                (f.numbers + f.cols_w, f.letters + f.rows_h, v.sheet_row_h())
+            })
+        };
+        let (old, z) = (still(self), ZOOMS[self.zoom]);
+        self.zoom = zoom;
+        let new = still(self);
+        let (view, off) = (self.view(), self.scroll.offset());
+        self.scroll.set_offset(point(
+            px(zoomed_offset(f32::from(off.x), view.0, (old.0, new.0), ZOOMS[zoom] / z)),
+            px(zoomed_offset(f32::from(off.y), view.1, (old.1, new.1), new.2 / old.2)),
+        ));
+        cx.notify();
     }
 
     /// The height of a sheet row at the current zoom: one line of text, the cell's padding and the line under it. Every row has it
@@ -431,7 +496,7 @@ impl OfficeView {
     }
 
     /// One paragraph or cell: selectable, its emphasis and its matches marked, scrolled into view when it holds the current match.
-    fn text_el(&self, n: usize, text: &str, emph: &[(Range<usize>, Emph)], marks: Option<&Vec<(Range<usize>, bool)>>, inner: Option<&ScrollHandle>, after: &'static str) -> AnyElement {
+    fn text_el(&self, n: usize, text: &str, emph: &[(Range<usize>, Emph)], marks: Option<&Vec<(Range<usize>, bool)>>, inner: Option<&ScrollHandle>, reveal: Reveal, after: &'static str) -> AnyElement {
         let current = marks.and_then(|m| m.iter().find(|(_, cur)| *cur)).map(|(r, _)| r.clone());
         let runs = style_runs(text.len(), emph, marks.map(|m| m.as_slice()).unwrap_or(&[]), &self.p);
         let id: ElementId = match current {
@@ -444,9 +509,9 @@ impl OfficeView {
         if let Some(range) = current {
             let (outer, inner) = (self.scroll.clone(), inner.cloned());
             el = el.reveal(range, move |line, window, _| {
-                bring_into_view(&outer, line, true, inner.is_none());
+                bring_into_view(&outer, line, reveal.y, inner.is_none() && reveal.x, point(px(reveal.left), px(reveal.top)));
                 if let Some(inner) = &inner {
-                    bring_into_view(inner, line, false, true);
+                    bring_into_view(inner, line, false, true, point(px(0.), px(0.)));
                 }
                 window.refresh();
             });
@@ -463,21 +528,41 @@ impl OfficeView {
         chars.iter().map(|c| ((*c).max(4) as f32 * CHAR_PX + CELL_PAD).min(most) * ZOOMS[self.zoom]).collect()
     }
 
+    /// What stands still around the scrolling cells of `sheet`, whose columns are `widths` wide.
+    fn frame(&self, sheet: &OfficeSheet, widths: &[f32]) -> Frame {
+        let (z, h, view) = (ZOOMS[self.zoom], self.sheet_row_h(), self.view());
+        let digits = sheet.rows.len().to_string().len().max(2);
+        let numbers = ((digits as f32 * 0.62 * self.base + 12.0) * z).ceil();
+        let rows = frozen_fit((0..sheet.frozen.0.min(sheet.rows.len())).map(|_| h), view.1 - h);
+        let cols = frozen_fit(widths.iter().take(sheet.frozen.1).copied(), view.0 - numbers);
+        // (with the two border pixels of their own grid)
+        let rows_h = if rows > 0 { rows as f32 * h + 2.0 } else { 0.0 };
+        let cols_w = if cols > 0 { widths[..cols].iter().sum::<f32>() + 2.0 } else { 0.0 };
+        Frame { numbers, letters: h, rows, cols, rows_h, cols_w }
+    }
+
+    /// The size of the box a sheet is shown in; a guess until it was drawn once.
+    fn view(&self) -> (f32, f32) {
+        let b = self.scroll.bounds().size;
+        if b.height > px(0.) { (f32::from(b.width), f32::from(b.height)) } else { (1200.0, 1200.0) }
+    }
+
     /// A table: a head row on the accent's tint, the rows striped, lines between the columns as in a sheet. `n` numbers its cells in
-    /// reading order. `shown` (a sheet) draws only those rows and columns, with empty room for the others.
+    /// reading order. `part` (a sheet) draws only that part of it.
     #[allow(clippy::too_many_arguments)]
-    fn grid(&self, rows: &[Vec<String>], widths: &[f32], shown: Option<(Range<usize>, Range<usize>)>, sheet_ix: usize, piece: usize, n: &mut usize, marks: &HashMap<(usize, usize, usize, usize), Vec<(Range<usize>, bool)>>, inner: Option<&ScrollHandle>) -> Div {
+    fn grid(&self, rows: &[Vec<String>], widths: &[f32], part: Option<Part>, sheet_ix: usize, piece: usize, n: &mut usize, marks: &HashMap<(usize, usize, usize, usize), Vec<(Range<usize>, bool)>>, inner: Option<&ScrollHandle>) -> Div {
         let (p, z, sheet) = (&self.p, ZOOMS[self.zoom], self.sheet);
+        let whole = Part { rows: 0..rows.len(), cols: 0..widths.len(), shown: 0..rows.len(), across: 0..widths.len(), reveal: Reveal::ALL };
+        let Part { rows: part, cols, shown, across, reveal } = part.unwrap_or(whole);
         let head_bg = p.accent.opacity(if p.dark { 0.22 } else { 0.14 });
         // as wide as its columns (and the frame's two border pixels): a grid that took the pane's width let its rows run over the
         // edge unseen by the scroll area around it, which then had nothing to scroll and showed no bar
-        let total = widths.iter().sum::<f32>() + 2.0;
+        let total = widths[cols.clone()].iter().sum::<f32>() + 2.0;
         let mut grid = v_flex().flex_none().w(px(total)).border_1().border_color(p.border).rounded(theme::RADIUS_SM).overflow_hidden();
-        let (shown, across) = shown.unwrap_or((0..rows.len(), 0..widths.len()));
-        let before = widths[..across.start].iter().sum::<f32>();
+        let before = widths[cols.start..across.start].iter().sum::<f32>();
         let row_h = self.sheet_row_h();
-        if shown.start > 0 {
-            grid = grid.child(div().flex_none().h(px(shown.start as f32 * row_h)));
+        if shown.start > part.start {
+            grid = grid.child(div().flex_none().h(px((shown.start - part.start) as f32 * row_h)));
         }
         // numbered in reading order whichever cells are drawn, so a cell keeps its element (and its selection) as rows come and go
         let base = *n;
@@ -491,7 +576,7 @@ impl OfficeView {
                 .when(sheet, |d| d.flex_none().h(px(row_h)).overflow_hidden())
                 .when(head, |d| d.bg(head_bg).font_weight(FontWeight::SEMIBOLD))
                 .when(!head && ri % 2 == 0, |d| d.bg(p.hover))
-                .when(ri > 0, |d| d.border_t_1().border_color(p.divider))
+                .when(ri > part.start, |d| d.border_t_1().border_color(p.divider))
                 .when(before > 0.0, |d| d.child(div().flex_none().w(px(before))));
             for c in across.clone() {
                 let text = row.get(c).map(String::as_str).unwrap_or("");
@@ -502,17 +587,108 @@ impl OfficeView {
                         .px(px(CELL_PAD / 2.0 * z))
                         .py(px(4. * z))
                         .text_color(p.text)
-                        .when(c > 0, |d| d.border_l_1().border_color(p.divider))
+                        .when(c > cols.start, |d| d.border_l_1().border_color(p.divider))
                         .when(sheet, |d| d.whitespace_nowrap().overflow_hidden())
-                        .child(self.text_el(base + ri * widths.len() + c + 1, text, &[], marks.get(&(sheet_ix, piece, ri, c)), inner, if c > 0 { "\t" } else { "\n" })),
+                        .child(self.text_el(base + ri * widths.len() + c + 1, text, &[], marks.get(&(sheet_ix, piece, ri, c)), inner, reveal, if c > 0 { "\t" } else { "\n" })),
                 );
             }
             grid = grid.child(line);
         }
-        if shown.end < rows.len() {
-            grid = grid.child(div().flex_none().h(px((rows.len() - shown.end) as f32 * row_h)));
+        if shown.end < part.end {
+            grid = grid.child(div().flex_none().h(px((part.end - shown.end) as f32 * row_h)));
         }
         grid
+    }
+
+    /// A workbook's sheet, or a CSV file. Around its cells stand the row numbers and the column letters, which stay in view as in
+    /// Excel (the user: "a row number in front everywhere"), and so do the rows and columns frozen in the file.
+    ///
+    /// The scroll area holds only empty room of the sheet's size and lies under everything, so the wheel works wherever the pointer
+    /// is. The cells, letters and numbers are drawn over it, each part in a box of its own that cuts it off: a head laid over the
+    /// cells would let them shine through in a theme whose background is glass.
+    fn sheet_body(&self, sheet: &OfficeSheet, widths: &[f32], marks: &HashMap<(usize, usize, usize, usize), Vec<(Range<usize>, bool)>>) -> Div {
+        let (p, z, h) = (&self.p, ZOOMS[self.zoom], self.sheet_row_h());
+        let f = self.frame(sheet, widths);
+        let (left, top) = (f.numbers + f.cols_w, f.letters + f.rows_h);
+        let rest_w = widths[f.cols..].iter().sum::<f32>() + 2.0;
+        let rest_h = (sheet.rows.len() - f.rows) as f32 * h + 2.0;
+        let (all_w, all_h) = (left + rest_w + BAR, top + rest_h + BAR);
+        // (held to the sheet: after zooming out the scroll area corrects its own offset only while it is drawn)
+        let (view_w, view_h) = self.view();
+        let off = self.scroll.offset();
+        let x = f32::from(off.x).max(view_w - all_w).min(0.0);
+        let y = f32::from(off.y).max(view_h - all_h).min(0.0);
+        // only the rows in view and a few around them: a sheet of thousands of cells, each a selectable text, made every frame of
+        // a scroll slow
+        let first = (f.rows + (-y / h) as usize).saturating_sub(8).clamp(f.rows, sheet.rows.len());
+        let last = (f.rows + ((view_h - top - y).max(0.0) / h).ceil() as usize + 8).clamp(first, sheet.rows.len());
+        // (and of a very wide sheet only the columns in view)
+        let near = cols_in_view(&widths[f.cols..], -x, view_w - left);
+        let near = near.start + f.cols..near.end + f.cols;
+        let (cols, rows) = (widths.len(), sheet.rows.len());
+        let part = |rows: Range<usize>, cols: Range<usize>, shown: Range<usize>| {
+            let across = if cols.start >= f.cols { near.clone() } else { cols.clone() };
+            let reveal = Reveal { left, top, x: cols.start >= f.cols, y: rows.start >= f.rows };
+            let mut n = 0;
+            self.grid(&sheet.rows, widths, Some(Part { rows, cols, shown, across, reveal }), self.chosen, 0, &mut n, marks, None)
+        };
+        let clip = || div().absolute().overflow_hidden();
+        let letters = |cols: Range<usize>, before: f32| {
+            let mut line = h_flex().absolute().top_0().h_full().pl(px(1. + before));
+            for c in cols {
+                line = line.child(div().flex_none().w(px(widths[c])).text_center().whitespace_nowrap().child(column_name(c)));
+            }
+            line
+        };
+        // (counted as Excel counts them: an empty row of a workbook is kept by `rf_win::docs` for it, and a CSV file's first line is
+        // row 1)
+        let numbers = |rows: Range<usize>| {
+            let mut col = v_flex().absolute().left_0().w_full();
+            for r in rows {
+                col = col.child(div().flex_none().h(px(h)).flex().items_center().justify_end().pr(px(6. * z)).child((r + 1).to_string()));
+            }
+            col
+        };
+        let mut area = div()
+            .id("office-sheet")
+            .size_full()
+            .overflow_scroll()
+            .track_scroll(&self.scroll)
+            .child(div().w(px(all_w)).h(px(all_h)));
+        // both ways at once, so a touchpad moves the sheet diagonally (the user asked for it: one axis at a time felt stiff)
+        area.style().allow_concurrent_scroll = Some(true);
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(area)
+            .when(f.rows > 0 && f.cols > 0, |d| {
+                d.child(clip().left(px(f.numbers)).top(px(f.letters)).w(px(f.cols_w)).h(px(f.rows_h)).child(part(0..f.rows, 0..f.cols, 0..f.rows)))
+            })
+            .when(f.rows > 0, |d| {
+                let grid = part(0..f.rows, f.cols..cols, 0..f.rows).absolute().top_0().left(px(x));
+                d.child(clip().left(px(left)).top(px(f.letters)).right(px(BAR)).h(px(f.rows_h)).child(grid))
+            })
+            .when(f.cols > 0, |d| {
+                let grid = part(f.rows..rows, 0..f.cols, first..last).absolute().left_0().top(px(y));
+                d.child(clip().left(px(f.numbers)).top(px(top)).w(px(f.cols_w)).bottom(px(BAR)).child(grid))
+            })
+            .child(clip().left(px(left)).top(px(top)).right(px(BAR)).bottom(px(BAR)).child(part(f.rows..rows, f.cols..cols, first..last).absolute().left(px(x)).top(px(y))))
+            .child({
+                let strip = || clip().top_0().h(px(f.letters)).border_b_1().border_color(p.border).text_color(p.text_secondary);
+                let fixed = (f.cols > 0).then(|| strip().left(px(f.numbers)).w(px(f.cols_w)).child(letters(0..f.cols, 0.0).left_0()));
+                div().absolute().top_0().left_0().size_full().children(fixed).child(strip().left(px(left)).right(px(BAR)).child(letters(near.clone(), widths[f.cols..near.start].iter().sum()).left(px(x))))
+            })
+            .child({
+                let strip = || clip().left_0().w(px(f.numbers)).border_r_1().border_color(p.border).text_color(p.text_secondary);
+                // (below the 1-pixel top border of the grid beside them)
+                let fixed = (f.rows > 0).then(|| strip().top(px(f.letters)).h(px(f.rows_h)).child(numbers(0..f.rows).top(px(1.))));
+                let moving = numbers(first..last).top(px(y + 1.0 + (first - f.rows) as f32 * h));
+                div().absolute().top_0().left_0().size_full().children(fixed).child(strip().top(px(top)).bottom(px(BAR)).child(moving))
+            })
+            .child(Scrollbar::horizontal("office-sheet-x", &self.scroll, ScrollbarMode::Always).ink(p.text_secondary))
+            .child(Scrollbar::vertical("office-sheet-y", &self.scroll, ScrollbarMode::Always).ink(p.text_secondary))
     }
 
     fn tool(&self, id: &'static str, icon: L, on: bool, cx: &mut Context<Self>, f: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> Stateful<Div> {
@@ -621,72 +797,11 @@ impl OfficeView {
         let marks = self.marks();
         let mut n = 0usize;
         if self.sheet {
-            let sheet = self.sheets.get(self.chosen.min(self.sheets.len().saturating_sub(1))).filter(|s| !s.rows.is_empty());
-            // only the rows in view and a few around them: a sheet of thousands of cells, each a selectable text, made every frame of
-            // a scroll slow
-            let h = self.sheet_row_h();
-            let offset_y = f32::from(self.scroll.offset().y);
-            let rows = sheet.map(|s| {
-                let y = (-offset_y).max(0.0);
-                let view = f32::from(self.scroll.bounds().size.height);
-                let view = if view > 0.0 { view } else { 1200.0 };
-                let first = ((y / h) as usize).saturating_sub(8).min(s.rows.len());
-                let last = (((y + view) / h).ceil() as usize + 8).min(s.rows.len());
-                (s, first..last)
-            });
-            // Each row's number in a column on the left that stays when the sheet scrolls sideways, as in Excel (the user: "a row
-            // number in front everywhere"). The rows are counted as Excel counts them: an empty row of a workbook is kept by
-            // `rf_win::docs` for it, and a CSV file's first line is row 1.
-            let digits = sheet.map_or(1, |s| s.rows.len().to_string().len()).max(2);
-            let numbers_w = ((digits as f32 * 0.62 * self.base + 12.0) * z).ceil();
-            let numbers = rows.as_ref().map(|(_, shown)| {
-                // (lined up with the grid's rows: below its 1-pixel top border, moved as far as the sheet is scrolled down)
-                let mut col = v_flex().absolute().left_0().w_full().top(px(offset_y + 1.0 + shown.start as f32 * h));
-                for ri in shown.clone() {
-                    col = col.child(div().flex_none().h(px(h)).flex().items_center().justify_end().pr(px(6. * z)).child((ri + 1).to_string()));
-                }
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    // (clear of the sideways bar under the sheet)
-                    .bottom(px(12.))
-                    .w(px(numbers_w))
-                    .overflow_hidden()
-                    .bg(p.content_bg)
-                    .border_r_1()
-                    .border_color(p.border)
-                    .text_color(p.text_secondary)
-                    .child(col)
-            });
-            let mut area = div()
-                .id("office-sheet")
-                .size_full()
-                // room on the right and under the grid for the two bars, which lie along the box's own edges, and on the left for the
-                // row numbers, which lie over it
-                .pr_3()
-                .pb_3()
-                .when(numbers.is_some(), |d| d.pl(px(numbers_w)))
-                .overflow_scroll()
-                .track_scroll(&self.scroll)
-                .when_some(rows, |d, (s, shown)| {
-                    let widths = self.sheet_cols.get(self.chosen).map(|c| self.col_widths(c)).unwrap_or_default();
-                    let view = f32::from(self.scroll.bounds().size.width);
-                    let across = cols_in_view(&widths, -f32::from(self.scroll.offset().x), if view > 0.0 { view } else { 1200.0 });
-                    d.child(self.grid(&s.rows, &widths, Some((shown, across)), self.chosen, 0, &mut n, &marks, None))
-                });
-            // both ways at once, so a touchpad moves the sheet diagonally (the user asked for it: one axis at a time felt stiff)
-            area.style().allow_concurrent_scroll = Some(true);
-            return div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .child(area)
-                .children(numbers)
-                .child(Scrollbar::horizontal("office-sheet-x", &self.scroll, ScrollbarMode::Always).ink(p.text_secondary))
-                .child(Scrollbar::vertical("office-sheet-y", &self.scroll, ScrollbarMode::Always).ink(p.text_secondary))
-                .into_any_element();
+            let at = self.chosen.min(self.sheets.len().saturating_sub(1));
+            return match (self.sheets.get(at).filter(|s| !s.rows.is_empty()), self.sheet_cols.get(at)) {
+                (Some(sheet), Some(chars)) => self.sheet_body(sheet, &self.col_widths(chars), &marks).into_any_element(),
+                _ => div().flex_1().into_any_element(),
+            };
         }
         // (under the id of a document, all of which Ctrl+A selects)
         let mut col = v_flex().id(rf_ui::text::DOCUMENT).w_full().gap(px(10. * z)).pr_3();
@@ -700,7 +815,7 @@ impl OfficeView {
                         ParaKind::Heading(_) => 1.15,
                         _ => 1.0,
                     };
-                    let text = self.text_el(n, &para.text, &para.emph, marks.get(&(0, i, 0, 0)), None, "\n");
+                    let text = self.text_el(n, &para.text, &para.emph, marks.get(&(0, i, 0, 0)), None, Reveal::ALL, "\n");
                     col.child(
                         h_flex()
                             .w_full()
@@ -758,6 +873,9 @@ impl Render for OfficeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (p, z) = (self.p, ZOOMS[self.zoom]);
         let cut = self.sheet && self.sheets.get(self.chosen).is_some_and(|s| s.cut);
+        if !std::mem::replace(&mut self.sized, true) {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         let me = cx.entity().downgrade();
         v_flex()
             .relative()
@@ -870,23 +988,59 @@ fn cols_in_view(widths: &[f32], x: f32, view: f32) -> Range<usize> {
     first.saturating_sub(2).min(last)..last
 }
 
+/// A column's letters in Excel: 0 is A, 27 is AB.
+fn column_name(col: usize) -> String {
+    let mut name = Vec::new();
+    let mut n = col + 1;
+    while n > 0 {
+        name.push((b'A' + ((n - 1) % 26) as u8) as char);
+        n = (n - 1) / 26;
+    }
+    name.iter().rev().collect()
+}
+
+/// How many of the frozen rows or columns (`sizes`, in their order) stay in view: as many as fit in half of it. The panes were
+/// frozen for Excel's window; in a narrow preview they could leave no room for the cells that scroll.
+fn frozen_fit(sizes: impl Iterator<Item = f32>, view: f32) -> usize {
+    let mut used = 0.0;
+    sizes
+        .take_while(|s| {
+            used += s;
+            used <= view / 2.0
+        })
+        .count()
+}
+
+/// The scroll offset (0 or less) that keeps the middle of a view in place when what it shows becomes `ratio` times as large.
+/// `cover`: what stands still at the start of the view, before and after.
+fn zoomed_offset(off: f32, view: f32, cover: (f32, f32), ratio: f32) -> f32 {
+    // (the start stays the start)
+    if off >= 0.0 {
+        return 0.0;
+    }
+    let middle = |cover: f32| (view - cover) / 2.0;
+    (middle(cover.1) - (middle(cover.0) - off) * ratio).min(0.0)
+}
+
 /// Scroll `scroll` so that `line` (window coordinates) is inside its view, with a margin: down (`y`) and/or sideways (`x`).
-fn bring_into_view(scroll: &ScrollHandle, line: Bounds<Pixels>, y: bool, x: bool) {
+/// `cover`: what stands still over its left and top edge.
+fn bring_into_view(scroll: &ScrollHandle, line: Bounds<Pixels>, y: bool, x: bool, cover: Point<Pixels>) {
     const MARGIN: Pixels = px(24.);
     let view = scroll.bounds();
+    let (left, top) = (view.left() + cover.x, view.top() + cover.y);
     let mut off = scroll.offset();
     if y {
-        if line.top() < view.top() + MARGIN {
-            off.y += view.top() + MARGIN - line.top();
+        if line.top() < top + MARGIN {
+            off.y += top + MARGIN - line.top();
         } else if line.bottom() > view.bottom() - MARGIN {
             off.y -= line.bottom() - (view.bottom() - MARGIN);
         }
     }
     if x {
-        if line.left() < view.left() + MARGIN {
-            off.x += view.left() + MARGIN - line.left();
+        if line.left() < left + MARGIN {
+            off.x += left + MARGIN - line.left();
         } else if line.right() > view.right() - MARGIN {
-            off.x -= (line.right() - (view.right() - MARGIN)).min(line.left() - (view.left() + MARGIN));
+            off.x -= (line.right() - (view.right() - MARGIN)).min(line.left() - (left + MARGIN));
         }
     }
     let max = scroll.max_offset();
@@ -1047,7 +1201,8 @@ fn office_pieces(md: &str) -> Vec<Piece> {
     out
 }
 
-/// The sheets of a workbook's Markdown (`rf_win::docs::xlsx`: a `## name` heading per sheet, its table, `*…*` when cut short).
+/// The sheets of a workbook's Markdown (`rf_win::docs::xlsx`: a `## name` heading per sheet, `<!-- frozen rows columns -->` when it has
+/// any, its table, `*…*` when cut short).
 pub(crate) fn office_sheets(md: &str) -> Vec<OfficeSheet> {
     let mut sheets: Vec<OfficeSheet> = Vec::new();
     for block in office_blocks(md) {
@@ -1060,7 +1215,10 @@ pub(crate) fn office_sheets(md: &str) -> Vec<OfficeSheet> {
                         while let Some(c) = chars.next() {
                             if c == '\\' { plain.extend(chars.next()) } else { plain.push(c) }
                         }
-                        sheets.push(OfficeSheet { name: plain, rows: Vec::new(), cut: false });
+                        sheets.push(OfficeSheet { name: plain, rows: Vec::new(), cut: false, frozen: (0, 0) });
+                    } else if let Some(frozen) = line.strip_prefix("<!-- frozen ").and_then(|l| l.strip_suffix(" -->")) {
+                        let mut n = frozen.split(' ').map(|n| n.parse().unwrap_or(0));
+                        if let Some(last) = sheets.last_mut() { last.frozen = (n.next().unwrap_or(0), n.next().unwrap_or(0)) }
                     } else if line == "*…*" {
                         if let Some(last) = sheets.last_mut() { last.cut = true }
                     }
@@ -1068,7 +1226,7 @@ pub(crate) fn office_sheets(md: &str) -> Vec<OfficeSheet> {
             }
             OfficeBlock::Table(rows) => match sheets.last_mut() {
                 Some(last) if last.rows.is_empty() => last.rows = rows,
-                _ => sheets.push(OfficeSheet { name: String::new(), rows, cut: false }),
+                _ => sheets.push(OfficeSheet { name: String::new(), rows, cut: false, frozen: (0, 0) }),
             },
         }
     }
@@ -1133,6 +1291,45 @@ pub(crate) fn table_cells(line: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn columns_are_lettered_as_in_excel() {
+        let got: Vec<String> = [0, 25, 26, 27, 51, 52, 701, 702, 16_383].into_iter().map(super::column_name).collect();
+        assert_eq!(got, ["A", "Z", "AA", "AB", "AZ", "BA", "ZZ", "AAA", "XFD"]);
+    }
+
+    #[test]
+    fn a_workbooks_frozen_panes_reach_their_sheet() {
+        let sheets = super::office_sheets("## A\n\n<!-- frozen 2 1 -->\n\n| 1 |\n| --- |\n| 2 |\n\n## B\n\n| 1 |\n| --- |\n\n");
+        assert_eq!(sheets.iter().map(|s| (s.name.as_str(), s.rows.len(), s.frozen)).collect::<Vec<_>>(), [("A", 2, (2, 1)), ("B", 1, (0, 0))]);
+    }
+
+    /// A CSV file's first line is its head, which its own old table kept in view too.
+    #[test]
+    fn a_csv_files_head_stays_in_view() {
+        assert_eq!(super::csv_sheet("a,b\n1,2\n", ',', false).frozen, (1, 0));
+    }
+
+    /// Frozen rows leave most of a small pane to the rows that scroll.
+    #[test]
+    fn frozen_rows_take_at_most_half_of_the_view() {
+        assert_eq!(super::frozen_fit([20.0; 3].into_iter(), 300.0), 3);
+        assert_eq!(super::frozen_fit([20.0; 40].into_iter(), 300.0), 7);
+        assert_eq!(super::frozen_fit([400.0].into_iter(), 300.0), 0);
+    }
+    /// Zooming keeps what is in the middle of the view there: on row 999 it went on to about row 1300, as the scroll offset stayed
+    /// the same while the rows got lower.
+    #[test]
+    fn zooming_keeps_the_middle_of_the_view() {
+        use super::zoomed_offset;
+        // rows of 20 px in a view of 400 px: the middle is at 19 800 + 200 px, row 1000; at half the size that row is at 10 000 px
+        assert_eq!(zoomed_offset(-19_800.0, 400.0, (0.0, 0.0), 0.5), -9_800.0);
+        // under a head of 40 px that shrinks to 20 px, the middle of the cells moves up by 10 px
+        assert_eq!(zoomed_offset(-1000.0, 440.0, (40.0, 20.0), 0.5), -390.0);
+        // the start of a sheet stays its start, and a small sheet does not leave it
+        assert_eq!(zoomed_offset(0.0, 400.0, (0.0, 0.0), 2.0), 0.0);
+        assert_eq!(zoomed_offset(-10.0, 400.0, (0.0, 0.0), 0.5), 0.0);
+    }
+
     /// An Office file's Markdown comes apart into its prose and its tables, with the cells as they were written (a bar or a star
     /// in a cell is escaped by `docs::cell`, and comes back without the backslash).
     #[test]
@@ -1156,9 +1353,9 @@ mod tests {
         assert_eq!(
             super::office_sheets(book),
             vec![
-                super::OfficeSheet { name: "Sales #1".into(), rows: vec![vec!["A".into(), "B".into()], vec!["1".into(), "2".into()]], cut: true },
-                super::OfficeSheet { name: "Empty".into(), rows: vec![], cut: false },
-                super::OfficeSheet { name: "Notes".into(), rows: vec![vec!["X".into()], vec!["y".into()]], cut: false },
+                super::OfficeSheet { name: "Sales #1".into(), rows: vec![vec!["A".into(), "B".into()], vec!["1".into(), "2".into()]], cut: true, frozen: (0, 0) },
+                super::OfficeSheet { name: "Empty".into(), rows: vec![], cut: false, frozen: (0, 0) },
+                super::OfficeSheet { name: "Notes".into(), rows: vec![vec!["X".into()], vec!["y".into()]], cut: false, frozen: (0, 0) },
             ]
         );
         // a line that starts with a bar but has no rule under it stays prose
