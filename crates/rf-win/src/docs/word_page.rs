@@ -41,6 +41,15 @@ pub enum Align {
     Right,
 }
 
+/// Where in its cell a text stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Anchor {
+    #[default]
+    Top,
+    Middle,
+    Bottom,
+}
+
 /// How a stretch of text looks where it differs from the plain text of its paragraph.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Look {
@@ -87,10 +96,21 @@ pub struct Picture {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Table {
     pub widths: Vec<f32>,
-    pub rows: Vec<Vec<Cell>>,
-    pub lines: bool,
+    pub rows: Vec<Row>,
     pub align: Align,
+    /// Where it starts, from the left margin of the page (less than 0: out in the margin).
+    pub left: f32,
 }
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Row {
+    pub cells: Vec<Cell>,
+    /// It is at least this high.
+    pub height: f32,
+}
+
+/// A line round a cell: its colour and how thick it is.
+pub type Edge = Option<(u32, f32)>;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Cell {
@@ -100,6 +120,9 @@ pub struct Cell {
     pub fill: Option<u32>,
     /// It goes on from the cell above.
     pub lower: bool,
+    /// The lines at its left, top, right and bottom.
+    pub lines: [Edge; 4],
+    pub anchor: Anchor,
 }
 
 /// What a style or a paragraph says of its text; None where it says nothing.
@@ -162,13 +185,16 @@ impl ParaProps {
     }
 }
 
+/// What a table, its style or a cell says of the lines: left, top, right, bottom, between the rows and between the columns.
+type Lines = [Option<Edge>; 6];
+
 #[derive(Default)]
 struct Style {
     based_on: Option<String>,
     run: RunProps,
     para: ParaProps,
-    /// A table style that draws lines.
-    lines: bool,
+    /// The lines a table style draws.
+    lines: Lines,
 }
 
 /// A twentieth of a point, Word's usual measure, in pixels.
@@ -287,14 +313,14 @@ impl Reader {
     }
 
     /// A style with those it is based on under it.
-    fn style(&self, id: &str) -> (RunProps, ParaProps, bool) {
+    fn style(&self, id: &str) -> (RunProps, ParaProps, Lines) {
         let mut chain = Vec::new();
         let mut at = Some(id);
         while let Some(s) = at.and_then(|id| self.styles.get(id)).filter(|_| chain.len() < STYLE_DEPTH) {
             chain.push(s);
             at = s.based_on.as_deref();
         }
-        chain.iter().rev().fold(Default::default(), |(r, p, l): (RunProps, ParaProps, bool), s| (r.with(&s.run), p.with(&s.para), l || s.lines))
+        chain.iter().rev().fold(Default::default(), |(r, p, l): (RunProps, ParaProps, Lines), s| (r.with(&s.run), p.with(&s.para), over(l, s.lines)))
     }
 
     fn read_styles(&mut self, xml: &str) {
@@ -309,7 +335,7 @@ impl Reader {
             if attr(s, "type") == Some("paragraph") && matches!(attr(s, "default"), Some("1" | "true")) {
                 self.plain = id.to_string();
             }
-            let lines = child(s, "tblPr").is_some_and(has_lines);
+            let lines = lines(child(s, "tblPr"), "tblBorders");
             let style = Style { based_on: val(s, "basedOn").map(str::to_string), run: self.run_props(child(s, "rPr")), para: self.para_props(child(s, "pPr")), lines };
             self.styles.insert(id.to_string(), style);
         }
@@ -465,11 +491,15 @@ impl Reader {
 
     fn table(&mut self, tbl: Node) {
         let props = child(tbl, "tblPr");
-        let (_, para, lines) = props.and_then(|p| val(p, "tblStyle")).map(|s| self.style(s)).unwrap_or_default();
+        let (_, para, ruled) = props.and_then(|p| val(p, "tblStyle")).map(|s| self.style(s)).unwrap_or_default();
         let widths: Vec<f32> = child(tbl, "tblGrid").map(|g| g.children().filter_map(|c| attr(c, "w").and_then(twips)).collect()).unwrap_or_default();
         let align = props.map(|p| self.para_props(Some(p)).align.unwrap_or_default()).unwrap_or_default();
-        let empty = Table { widths, rows: Vec::new(), lines: lines || props.is_some_and(has_lines), align };
+        let ruled = over(ruled, lines(props, "tblBorders"));
+        // (one in the middle or at the right stands there whatever its indent)
+        let left = if align == Align::Left { props.and_then(|p| child(p, "tblInd")).and_then(|i| attr(i, "w")).and_then(twips).unwrap_or(0.0) } else { 0.0 };
+        let empty = Table { widths, rows: Vec::new(), align, left };
         let mut table = empty.clone();
+        let mut told = Vec::new();
         for tr in inside(tbl, "tr") {
             let props = child(tr, "trPr");
             if props.is_some_and(|p| child(p, "del").is_some()) {
@@ -477,14 +507,16 @@ impl Reader {
             }
             // (a page that ended in a row: the row goes to the next page whole)
             if !table.rows.is_empty() && tr.descendants().any(|n| is(n, "lastRenderedPageBreak")) {
+                rule(&mut table, &ruled, &std::mem::take(&mut told));
                 self.put(Block::Table(std::mem::replace(&mut table, empty.clone())));
                 self.turn(true);
             }
             let number = |n: Option<Node>, name: &str| n.and_then(|p| val(p, name)).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(64);
-            let mut row = Vec::new();
+            let mut row = Row { height: props.and_then(|p| val(p, "trHeight")).and_then(twips).unwrap_or(0.0).max(0.0), cells: Vec::new() };
             if number(props, "gridBefore") > 0 {
-                row.push(Cell { span: number(props, "gridBefore"), ..Cell::default() });
+                row.cells.push(Cell { span: number(props, "gridBefore"), ..Cell::default() });
             }
+            let mut own = vec![Lines::default(); row.cells.len()];
             for tc in inside(tr, "tc") {
                 let props = child(tc, "tcPr");
                 let lower = props.and_then(|p| child(p, "vMerge")).is_some_and(|m| attr(m, "val") != Some("restart"));
@@ -493,18 +525,61 @@ impl Reader {
                 self.blocks(tc, Some(&para));
                 let blocks = std::mem::replace(&mut self.pages, outer.0).into_iter().flatten().collect();
                 self.used = outer.1;
-                row.push(Cell { span: number(props, "gridSpan").max(1), blocks, fill: fill(props).flatten(), lower });
+                let anchor = match props.and_then(|p| val(p, "vAlign")) {
+                    Some("center" | "both") => Anchor::Middle,
+                    Some("bottom") => Anchor::Bottom,
+                    _ => Anchor::Top,
+                };
+                own.push(lines(props, "tcBorders"));
+                row.cells.push(Cell { span: number(props, "gridSpan").max(1), blocks, fill: fill(props).flatten(), lower, anchor, ..Cell::default() });
             }
+            told.push(own);
             table.rows.push(row);
         }
         if !table.rows.is_empty() {
+            rule(&mut table, &ruled, &told);
             self.put(Block::Table(table));
         }
     }
 }
 
-fn has_lines(tbl_pr: Node) -> bool {
-    child(tbl_pr, "tblBorders").is_some_and(|b| b.children().any(|l| attr(l, "val").is_some_and(|v| v != "none" && v != "nil")))
+fn lines(n: Option<Node>, name: &str) -> Lines {
+    let Some(b) = n.and_then(|n| child(n, name)) else { return Lines::default() };
+    [["left", "start"], ["top", ""], ["right", "end"], ["bottom", ""], ["insideH", ""], ["insideV", ""]].map(|names| {
+        let l = names.iter().find_map(|n| child(b, n))?;
+        Some(match attr(l, "val") {
+            None | Some("none" | "nil") => None,
+            // (in eighths of a point; "auto" is black)
+            _ => Some((attr(l, "color").and_then(hex).unwrap_or(0), attr(l, "sz").and_then(|v| v.parse::<f32>().ok()).unwrap_or(4.0).clamp(2.0, 96.0) / 6.0)),
+        })
+    })
+}
+
+/// `a` with what `b` says laid over it.
+fn over(a: Lines, b: Lines) -> Lines {
+    std::array::from_fn(|i| b[i].or(a[i]))
+}
+
+/// Gives every cell its lines: what it says itself (`told`), else what the table says of its edge and of the lines inside.
+fn rule(table: &mut Table, of: &Lines, told: &[Vec<Lines>]) {
+    let at = |row: &Row, i: usize| row.cells[..i].iter().map(|c| c.span).sum::<usize>();
+    // the columns of each row that go on from the row above
+    let lower: Vec<Vec<usize>> = table.rows.iter().map(|r| (0..r.cells.len()).filter(|i| r.cells[*i].lower).map(|i| at(r, i)).collect()).collect();
+    let last = table.rows.len().saturating_sub(1);
+    for (r, row) in table.rows.iter_mut().enumerate() {
+        let end = row.cells.len().saturating_sub(1);
+        for i in 0..row.cells.len() {
+            let col = at(row, i);
+            let side = |s: usize, inside: usize, edge: bool| told[r][i][s].or(of[if edge { s } else { inside }]).flatten();
+            row.cells[i].lines = [
+                side(0, 5, i == 0),
+                // (one merged with the cell above has no line between them)
+                side(1, 4, r == 0).filter(|_| !row.cells[i].lower),
+                side(2, 5, i == end),
+                side(3, 4, r == last).filter(|_| !lower.get(r + 1).is_some_and(|l| l.contains(&col))),
+            ];
+        }
+    }
 }
 
 enum Part {
@@ -750,11 +825,28 @@ mod tests {
         let d = of(&body);
         assert_eq!(d.pages.len(), 2);
         let Block::Table(t) = &d.pages[0][0] else { panic!() };
-        assert_eq!((&t.widths[..], t.lines, t.align, t.rows.len()), (&[100.0, 200.0][..], true, Align::Center, 1));
-        assert_eq!((t.rows[0][0].span, t.rows[0][0].fill, para(&t.rows[0][0].blocks[0]).after), (2, Some(0xDDEEFF), 0.0));
+        assert_eq!((&t.widths[..], t.align, t.rows.len()), (&[100.0, 200.0][..], Align::Center, 1));
+        assert_eq!((t.rows[0].cells[0].span, t.rows[0].cells[0].fill, para(&t.rows[0].cells[0].blocks[0]).after), (2, Some(0xDDEEFF), 0.0));
         let Block::Table(t) = &d.pages[1][0] else { panic!() };
-        assert!(t.rows[0][0].lower);
-        assert_eq!(para(&t.rows[0][1].blocks[0]).text, "x");
+        assert!(t.rows[0].cells[0].lower);
+        assert_eq!(para(&t.rows[0].cells[1].blocks[0]).text, "x");
+    }
+
+    #[test]
+    fn a_table_stands_and_is_ruled_as_it_says() {
+        let cell = |props: &str| format!("<w:tc><w:tcPr>{props}</w:tcPr>{}</w:tc>", p("", "x"));
+        let grey = r#"<w:tcBorders><w:left w:val="nil"/><w:bottom w:val="single" w:sz="12" w:color="E6E6E6"/></w:tcBorders><w:vAlign w:val="center"/>"#;
+        let body = format!(
+            r#"<w:tbl><w:tblPr><w:tblInd w:w="-1500" w:type="dxa"/><w:tblBorders><w:left w:val="single"/><w:top w:val="single" w:sz="6"/><w:insideH w:val="single" w:sz="6" w:color="FF0000"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="1500"/><w:gridCol w:w="1500"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="600"/></w:trPr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>"#,
+            cell(r#"<w:vMerge w:val="restart"/>"#), cell(grey), cell("<w:vMerge/>"), cell(""),
+        );
+        let Block::Table(t) = &of(&body).pages[0][0] else { panic!() };
+        assert_eq!((t.left, t.rows[0].height, t.rows[1].height), (-100.0, 40.0, 0.0));
+        let red = Some((0xFF0000, 1.0));
+        let of = |r: usize, c: usize| t.rows[r].cells[c].lines;
+        assert_eq!(of(0, 0), [Some((0, 4.0 / 6.0)), Some((0, 1.0)), None, None], "nothing between two merged cells");
+        assert_eq!((of(0, 1), t.rows[0].cells[1].anchor), ([None, Some((0, 1.0)), None, Some((0xE6E6E6, 2.0))], Anchor::Middle));
+        assert_eq!((of(1, 0)[1], of(1, 1)[1], of(1, 1)[3]), (None, red, None));
     }
 
     #[test]

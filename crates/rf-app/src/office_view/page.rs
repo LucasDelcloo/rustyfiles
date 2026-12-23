@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use rf_win::docs::word_page::{Align, Block, Look, Pages, Para, Table};
+use rf_win::docs::word_page::{Align, Anchor, Block, Look, Pages, Para, Table};
 
 use super::*;
 
@@ -26,7 +26,7 @@ pub(super) type Heights = Rc<RefCell<Vec<f32>>>;
 fn each<'a>(blocks: &'a [Block], n: &mut usize, f: &mut dyn FnMut(usize, &'a Block)) {
     for b in blocks {
         if let Block::Table(t) = b {
-            t.rows.iter().flatten().for_each(|c| each(&c.blocks, n, f));
+            t.rows.iter().flat_map(|r| &r.cells).for_each(|c| each(&c.blocks, n, f));
         } else {
             f(*n, b);
             *n += 1;
@@ -85,7 +85,7 @@ pub(super) fn use_fonts(pages: &mut Pages, here: &[String]) {
         for b in blocks {
             match b {
                 Block::Para(p) => p.font = font_here(&p.font, here),
-                Block::Table(t) => t.rows.iter_mut().flatten().for_each(|c| walk(&mut c.blocks, here)),
+                Block::Table(t) => t.rows.iter_mut().flat_map(|r| &mut r.cells).for_each(|c| walk(&mut c.blocks, here)),
                 Block::Picture(_) => {}
             }
         }
@@ -224,7 +224,7 @@ impl OfficeView {
                     let row = h_flex().w_full().pl(px(p.left.max(0.0) * k));
                     col.child(aligned(row, p.align).child(self.picture_el(*n - 1, p.size, p.size.0 * k)))
                 }
-                Block::Table(t) => col.child(aligned(h_flex().w_full(), t.align).child(self.paper_table(t, k, n, marks))),
+                Block::Table(t) => col.child(aligned(h_flex().w_full(), t.align).child(self.paper_table(t, k, n, marks).ml(px(t.left * k)))),
             };
         }
         col
@@ -266,31 +266,43 @@ impl OfficeView {
     }
 
     fn paper_table(&self, table: &Table, k: f32, n: &mut usize, marks: &Marks) -> Div {
-        let line = Hsla::from(rgb(INK)).opacity(0.7);
-        let lines = table.lines;
-        let mut grid = v_flex().flex_none().when(lines, |d| d.border_r_1().border_b_1().border_color(line));
+        let mut grid = v_flex().flex_none();
         for row in &table.rows {
             let mut at = 0;
-            let mut cells = h_flex().items_stretch();
-            for cell in row {
+            let mut cells = h_flex().items_stretch().min_h(px(row.height * k));
+            for cell in &row.cells {
                 let width: f32 = (at..at + cell.span).map(|c| table.widths.get(c).copied().unwrap_or(96.0)).sum();
                 at += cell.span;
+                // (each line lies on the edge itself, where the cell beside it draws the same one)
+                let edge = |side: usize| cell.lines[side].map(|(color, w)| (thick(w, k), div().absolute().bg(rgb(color))));
                 cells = cells.child(
-                    div()
+                    v_flex()
+                        .relative()
                         .flex_none()
                         .w(px(width * k))
                         .px(px(CELL * k))
-                        .when(lines, |d| d.border_l_1().border_color(line))
-                        // (one merged with the cell above has no line between them)
-                        .when(lines && !cell.lower, |d| d.border_t_1())
+                        .map(|d| match cell.anchor {
+                            Anchor::Top => d,
+                            Anchor::Middle => d.justify_center(),
+                            Anchor::Bottom => d.justify_end(),
+                        })
                         .when_some(cell.fill, |d, c| d.bg(rgb(c)))
-                        .child(self.paper_blocks(&cell.blocks, k, n, marks)),
+                        .child(self.paper_blocks(&cell.blocks, k, n, marks).flex_none())
+                        .children(edge(0).map(|(w, d)| d.top_0().bottom_0().left(px(-w / 2.0)).w(px(w))))
+                        .children(edge(1).map(|(w, d)| d.left_0().right_0().top(px(-w / 2.0)).h(px(w))))
+                        .children(edge(2).map(|(w, d)| d.top_0().bottom_0().right(px(-w / 2.0)).w(px(w))))
+                        .children(edge(3).map(|(w, d)| d.left_0().right_0().bottom(px(-w / 2.0)).h(px(w)))),
                 );
             }
             grid = grid.child(cells);
         }
         grid
     }
+}
+
+/// How thick a line is drawn: a thin one stays seen on a small page.
+fn thick(line: f32, k: f32) -> f32 {
+    (line * k).max(0.75)
 }
 
 fn aligned(row: Div, align: Align) -> Div {
@@ -304,13 +316,13 @@ fn aligned(row: Div, align: Align) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{BAR, GAP, all, fit, font_here, in_view};
-    use rf_win::docs::word_page::{Block, Cell, Pages, Para, Table};
+    use rf_win::docs::word_page::{Block, Cell, Pages, Para, Row, Table};
 
     #[test]
     fn paragraphs_are_numbered_as_they_are_read() {
         let p = |t: &str| Block::Para(Para { text: t.into(), ..Para::default() });
         let cell = |b| Cell { span: 1, blocks: vec![b], ..Cell::default() };
-        let table = Block::Table(Table { rows: vec![vec![cell(p("b")), cell(p("c"))]], ..Table::default() });
+        let table = Block::Table(Table { rows: vec![Row { cells: vec![cell(p("b")), cell(p("c"))], ..Row::default() }], ..Table::default() });
         let pages = Pages { size: (800.0, 1000.0), margins: [0.0; 4], pages: vec![vec![p("a"), table], vec![p("d")]] };
         let got: Vec<_> = all(&pages).into_iter().map(|(page, n, b)| (page, n, if let Block::Para(p) = b { p.text.as_str() } else { "" })).collect();
         assert_eq!(got, [(0, 0, "a"), (0, 1, "b"), (0, 2, "c"), (1, 3, "d")]);
