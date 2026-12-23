@@ -16,6 +16,7 @@ pub mod markdown;
 pub mod pdf;
 pub mod rd_video;
 pub mod text;
+mod text_find;
 mod text_select;
 pub mod video;
 pub mod zoom;

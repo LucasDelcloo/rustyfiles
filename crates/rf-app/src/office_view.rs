@@ -28,14 +28,14 @@ mod slide;
 use page::Paper;
 
 /// The zoom steps, as a browser has them.
-const ZOOMS: [f32; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
-const ZOOM_100: usize = 5;
+pub(crate) const ZOOMS: [f32; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+pub(crate) const ZOOM_100: usize = 5;
 /// The room left and right of a cell's text, together.
 const CELL_PAD: f32 = 20.0;
 /// How far Ctrl and the wheel must turn for one zoom step: a mouse's notch is about this much.
-const ZOOM_TURN_PX: f32 = 40.0;
+pub(crate) const ZOOM_TURN_PX: f32 = 40.0;
 /// How far two fingers must spread (12 %) for one zoom step, as the file list's pinch (`folder_view`).
-const PINCH_STEP: f32 = 0.12;
+pub(crate) const PINCH_STEP: f32 = 0.12;
 /// More matches than this are not marked (a single letter in a big sheet): the count says so.
 const MAX_HITS: usize = 2000;
 /// A longer Office text than this is taken apart off the interface thread.
@@ -937,18 +937,7 @@ impl OfficeView {
     }
 
     fn tool(&self, id: &'static str, icon: L, on: bool, cx: &mut Context<Self>, f: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> Stateful<Div> {
-        let p = &self.p;
-        div()
-            .id(id)
-            .size(px(24.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(theme::RADIUS_SM)
-            .text_color(if on { p.text } else { p.text_secondary.opacity(0.5) })
-            .when(on, |d| d.cursor_pointer().hover(|s| s.bg(p.hover)))
-            .child(Icon::new(icon).size(px(14.)))
+        tool_button(id, icon, on, &self.p)
             .on_click(cx.listener(move |v, _, _, cx| f(v, cx)))
     }
 
@@ -968,24 +957,7 @@ impl OfficeView {
             .flex_none()
             .gap_1()
             .items_center()
-            .child(
-                h_flex()
-                    .h(px(26.))
-                    .w(px(170.))
-                    .px_2()
-                    .gap_1()
-                    .items_center()
-                    .rounded(theme::RADIUS_SM)
-                    // while it has the keys: on the page's own colour, outlined in the accent (without, nothing showed that a click
-                    // had put the caret in it)
-                    .bg(if active { p.content_bg } else { p.hover })
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.border })
-                    .when(active, |d| d.shadow(vec![BoxShadow { color: p.accent.opacity(0.25), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(2.), inset: false }]))
-                    .child(Icon::new(L::Search).size(px(12.)).text_color(p.text_secondary))
-                    // (in the text's own colours: on the white page the theme's light text could not be seen)
-                    .child(crate::text_menu::input(&self.query).appearance(false).h_full().p_0().clear_button(t!("Temizle")).text_color(p.text)),
-            )
+            .child(find_box(&self.query, active, &p))
             .when_some(count, |d, c| {
                 d.child(div().flex_none().px_1().text_color(if found { p.text_secondary } else { p.danger }).child(c))
                     .child(self.tool("office-prev", L::ChevronUp, found, cx, |v, cx| v.step(-1, cx)))
@@ -1346,8 +1318,43 @@ fn bring_into_view(scroll: &ScrollHandle, line: Bounds<Pixels>, y: bool, x: bool
     scroll.set_offset(off);
 }
 
+/// The box to type a search in; `active`: it has the keyboard. The text viewer has the same (`look::viewers::text`).
+pub(crate) fn find_box(query: &Entity<InputState>, active: bool, p: &Palette) -> Div {
+    h_flex()
+        .h(px(26.))
+        .w(px(170.))
+        .px_2()
+        .gap_1()
+        .items_center()
+        .rounded(theme::RADIUS_SM)
+        // while it has the keys: on the page's own colour, outlined in the accent (without, nothing showed that a click
+        // had put the caret in it)
+        .bg(if active { p.content_bg } else { p.hover })
+        .border_1()
+        .border_color(if active { p.accent } else { p.border })
+        .when(active, |d| d.shadow(vec![BoxShadow { color: p.accent.opacity(0.25), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(2.), inset: false }]))
+        .child(Icon::new(L::Search).size(px(12.)).text_color(p.text_secondary))
+        // (in the text's own colours: on the white page the theme's light text could not be seen)
+        .child(crate::text_menu::input(query).appearance(false).h_full().p_0().clear_button(t!("Temizle")).text_color(p.text))
+}
+
+/// A button beside the find box; `on`: it can be pressed.
+pub(crate) fn tool_button(id: &'static str, icon: L, on: bool, p: &Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(24.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::RADIUS_SM)
+        .text_color(if on { p.text } else { p.text_secondary.opacity(0.5) })
+        .when(on, |d| d.cursor_pointer().hover(|s| s.bg(p.hover)))
+        .child(Icon::new(icon).size(px(14.)))
+}
+
 /// The places `needle` stands in `hay`, case ignored (and the Turkish dotless ı taken as i), as byte ranges of `hay`.
-fn find(hay: &str, needle: &str) -> Vec<Range<usize>> {
+pub(crate) fn find(hay: &str, needle: &str) -> Vec<Range<usize>> {
     // (Turkish has a dotless ı whose capital is I, and a dotted İ whose small letter is i: the two i's count as one, as a word
     // written in capitals is lowercased by Rust's rules, which know only the dotted pair)
     let fold = |c: char| match c.to_lowercase().next().unwrap_or(c) {

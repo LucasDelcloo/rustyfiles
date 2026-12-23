@@ -13,6 +13,8 @@ use parking_lot::{Mutex, RwLock};
 const SNIFF: usize = 64 * 1024;
 /// Dizinleme parçası.
 const CHUNK: usize = 4 << 20;
+/// The most that is read of one line.
+const LINE_MAX: u64 = 1 << 20;
 /// The first piece is small, so that the first lines are there at once, from a slow drive too.
 const FIRST: usize = 256 << 10;
 
@@ -245,6 +247,45 @@ impl TextFile {
         if self.is_indexed() && n > 1 && *s.last().unwrap() >= self.len { n - 1 } else { n }
     }
 
+    /// Hands the lines from `from` on to `each`, up to some 4 MB of them read at once, until it returns false; gives the line to go on
+    /// from. That is `from` itself when no more lines are indexed. For going through the whole file: [`TextFile::line`] reads one line
+    /// at a time and keeps the last ones, which are those on screen.
+    pub fn read_lines(&self, from: usize, mut each: impl FnMut(usize, &str) -> bool) -> usize {
+        // (asked before the line starts are read: when it says the file is done, they are all there)
+        let done = self.is_indexed();
+        let mut at: Vec<u64> = {
+            let s = self.starts.read();
+            let Some(&a) = s.get(from) else { return from };
+            let mut at: Vec<u64> = s[from..].iter().copied().take_while(|b| b - a <= CHUNK as u64).collect();
+            match s.get(from + at.len()) {
+                // (a line longer than that goes alone)
+                Some(&b) if at.len() == 1 => at.push(b),
+                None if done && at.last().is_some_and(|b| *b < self.len) => at.push(self.len),
+                _ => {}
+            }
+            at
+        };
+        if at.len() < 2 {
+            return from;
+        }
+        // (of a line alone in its piece, no more than `line` gives of it)
+        if at.len() == 2 {
+            at[1] = at[1].min(at[0] + LINE_MAX);
+        }
+        let mut buf = vec![0u8; (at[at.len() - 1] - at[0]) as usize];
+        if self.read(&mut buf, at[0]).is_none() {
+            return from;
+        }
+        for (k, w) in at.windows(2).enumerate() {
+            let line = &buf[(w[0] - at[0]) as usize..(w[1].min(w[0] + LINE_MAX) - at[0]) as usize];
+            let (s, _) = self.enc.decode_without_bom_handling(line);
+            if !each(from + k, s.trim_end_matches(['\n', '\r'])) {
+                return from + k + 1;
+            }
+        }
+        from + at.len() - 1
+    }
+
     /// `i`. satır (satır sonu olmadan); dizinlenmemişse None.
     pub fn line(&self, i: usize) -> Option<String> {
         if let Some(s) = self.cache.lock().get(&i) {
@@ -260,7 +301,7 @@ impl TextFile {
             };
             (a, b)
         };
-        let mut buf = vec![0u8; (b - a).min(1 << 20) as usize];
+        let mut buf = vec![0u8; (b - a).min(LINE_MAX) as usize];
         self.read(&mut buf, a)?;
         let (s, _) = self.enc.decode_without_bom_handling(&buf);
         let line = s.trim_end_matches(['\n', '\r']).to_string();
@@ -370,6 +411,34 @@ mod tests {
     }
 
     #[test]
+    fn lines_are_read_through_piece_by_piece() {
+        let path = std::env::temp_dir().join(format!("rf-textload-through-{}.txt", std::process::id()));
+        // over one piece, with a line longer than a piece in it
+        let mut lines: Vec<String> = (0..500_000).map(|i| format!("line {i}")).collect();
+        lines[300_000] = "x".repeat(5 << 20);
+        std::fs::write(&path, lines.join("\r\n") + "\r\n").unwrap();
+        let f = TextFile::open(&path).unwrap();
+        f.index_all();
+        let (mut from, mut seen, mut pieces) = (0, 0, 0);
+        loop {
+            let next = f.read_lines(from, |i, line| {
+                assert_eq!(i, seen);
+                assert!(line == lines[i] || i == 300_000 && line.len() == 1 << 20, "line {i}");
+                seen += 1;
+                true
+            });
+            if next == from {
+                break;
+            }
+            (from, pieces) = (next, pieces + 1);
+        }
+        assert_eq!((from, seen), (f.line_count(), 500_000));
+        assert!(pieces > 2);
+        assert_eq!(f.read_lines(7, |_, _| false), 8, "it stops when asked");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn line_index_utf16() {
         let path = std::env::temp_dir().join(format!("rf-textload16-{}.txt", std::process::id()));
         std::fs::write(&path, utf16le_bom("bir\niki\nüç")).unwrap();
@@ -377,6 +446,12 @@ mod tests {
         f.index_all();
         assert_eq!(f.line_count(), 3);
         assert_eq!(f.line(2).unwrap(), "üç");
+        let mut all = Vec::new();
+        f.read_lines(0, |_, l| {
+            all.push(l.to_string());
+            true
+        });
+        assert_eq!(all, ["bir", "iki", "üç"]);
         let _ = std::fs::remove_file(&path);
     }
 }
