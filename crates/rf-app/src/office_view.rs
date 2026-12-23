@@ -23,6 +23,9 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 mod page;
+mod slide;
+
+use page::Paper;
 
 /// The zoom steps, as a browser has them.
 const ZOOMS: [f32; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
@@ -151,6 +154,12 @@ struct Picture {
 /// Decodes a picture, `scale` times its size on the page (never larger than it is). None for a kind that is not
 /// decoded here, a drawing of Windows' own (EMF, WMF) mostly.
 fn decode_picture(bytes: &[u8], pic: &Picture, scale: f32) -> Option<Arc<RenderImage>> {
+    let mut buf = decode(bytes, pic.size, pic.crop, scale)?;
+    crate::icon_theme::to_bgra(buf.as_mut());
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+fn decode(bytes: &[u8], size: (f32, f32), crop: [u32; 4], scale: f32) -> Option<image::RgbaImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16384);
@@ -158,23 +167,21 @@ fn decode_picture(bytes: &[u8], pic: &Picture, scale: f32) -> Option<Arc<RenderI
     reader.limits(limits);
     let img = reader.decode().ok()?;
     let (w, h) = (img.width() as u64, img.height() as u64);
-    let [l, t, r, b] = pic.crop.map(u64::from);
+    let [l, t, r, b] = crop.map(u64::from);
     let part = |side: u64, from: u64, to: u64| ((side * from / 100_000) as u32, (side * (100_000 - from - to) / 100_000).max(1) as u32);
     let ((x, cw), (y, ch)) = (part(w, l, r), part(h, t, b));
-    let img = if pic.crop == [0; 4] { img } else { img.crop_imm(x, y, cw, ch) };
+    let img = if crop == [0; 4] { img } else { img.crop_imm(x, y, cw, ch) };
     // (no more pixels than the file has, but always in the shape it has on the page: GPUI draws a picture in its own shape, and one cut
     // down side by side ran over the text under it)
-    let scale = scale.min((img.width() as f32 / pic.size.0).max(img.height() as f32 / pic.size.1));
+    let scale = scale.min((img.width() as f32 / size.0).max(img.height() as f32 / size.1));
     let want = |side: f32| ((side * scale).round() as u32).max(1);
-    let (tw, th) = (want(pic.size.0), want(pic.size.1));
-    let mut buf = if (tw, th) == (img.width(), img.height()) { img } else { img.resize_exact(tw, th, image::imageops::FilterType::Triangle) }.to_rgba8();
-    crate::icon_theme::to_bgra(buf.as_mut());
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+    let (tw, th) = (want(size.0), want(size.1));
+    Some(if (tw, th) == (img.width(), img.height()) { img } else { img.resize_exact(tw, th, image::imageops::FilterType::Triangle) }.to_rgba8())
 }
 
 /// How much larger than on the page the pictures are kept: twice, or less when they are too many for [`PICTURES_MAX`].
-fn picture_scale<'a>(pics: impl Iterator<Item = &'a Picture>) -> f32 {
-    let once: f32 = pics.map(|p| p.size.0 * p.size.1 * 4.0).sum();
+fn picture_scale(sizes: impl Iterator<Item = (f32, f32)>) -> f32 {
+    let once: f32 = sizes.map(|s| s.0 * s.1 * 4.0).sum();
     (PICTURES_MAX / once.max(1.0)).sqrt().min(2.0)
 }
 
@@ -250,13 +257,17 @@ pub struct OfficeView {
     pictures: HashMap<usize, Option<Arc<RenderImage>>>,
     /// The pictures being read, one after the other.
     reading: Option<Task<()>>,
-    /// A Word text is drawn as pages: what the button says, before the setting (`preview_word_pages`).
+    /// A Word or PowerPoint file is drawn as pages: what the button says, before the setting (`preview_word_pages`).
     as_pages: Option<bool>,
     /// What the text was last read as, to see that the setting changed.
     paged: bool,
-    /// Its pages, once they are read.
-    pages: Option<rf_win::docs::word_page::Pages>,
+    /// Its pages or slides, once they are read.
+    paper: Option<Paper>,
     heights: page::Heights,
+    /// The slides of a presentation are shown one at a time, and which one that is.
+    one: bool,
+    slide: usize,
+    wheel: slide::Wheel,
     chosen: usize,
     zoom: usize,
     zoom_turn: f32,
@@ -319,8 +330,11 @@ impl OfficeView {
             reading: None,
             as_pages: None,
             paged: false,
-            pages: None,
+            paper: None,
             heights: page::Heights::default(),
+            one: false,
+            slide: 0,
+            wheel: slide::Wheel::default(),
             chosen: 0,
             zoom: ZOOM_100,
             zoom_turn: 0.0,
@@ -354,7 +368,7 @@ impl OfficeView {
             self.text = text.clone();
             self.file = file.to_path_buf();
             self.forget_pictures(cx);
-            self.pages = None;
+            self.paper = None;
             self.sheet = sheet;
             self.csv = None;
             self.parse = None;
@@ -408,13 +422,21 @@ impl OfficeView {
         self.read_pictures(cx);
     }
 
-    /// A Word file, which can be drawn as pages.
-    fn is_word(&self) -> bool {
-        self.file.extension().is_some_and(|e| ["docx", "docm", "dotx"].iter().any(|w| e.eq_ignore_ascii_case(w)))
+    fn is_a(&self, kinds: &[&str]) -> bool {
+        self.file.extension().is_some_and(|e| kinds.iter().any(|w| e.eq_ignore_ascii_case(w)))
+    }
+
+    fn has_slides(&self) -> bool {
+        self.is_a(&["pptx", "pptm", "ppsx", "potx"])
+    }
+
+    /// A Word or PowerPoint file, which can be drawn as pages.
+    fn has_pages(&self) -> bool {
+        self.has_slides() || self.is_a(&["docx", "docm", "dotx"])
     }
 
     fn shows_pages(&self, cx: &App) -> bool {
-        self.is_word() && self.as_pages.unwrap_or_else(|| cx.global::<crate::settings::Settings>().preview_word_pages)
+        self.has_pages() && self.as_pages.unwrap_or_else(|| cx.global::<crate::settings::Settings>().preview_word_pages)
     }
 
     /// Reads the file as pages, off the interface thread. One that cannot be read so is drawn as text.
@@ -425,15 +447,17 @@ impl OfficeView {
         self.sheet_cols.clear();
         self.hits.clear();
         self.heights.borrow_mut().clear();
+        self.slide = 0;
         let file = self.file.clone();
-        let read = cx.background_spawn(async move { rf_win::docs::word_page::pages(&file) });
+        let slides = self.has_slides();
+        let read = cx.background_spawn(async move { if slides { rf_win::docs::slides::slides(&file).map(Paper::Slides) } else { rf_win::docs::word_page::pages(&file).map(Paper::Pages) } });
         self.parse = Some(cx.spawn(async move |this, cx| {
-            let pages = read.await;
+            let paper = read.await;
             let _ = this.update(cx, |v, cx| {
-                match pages {
-                    Some(mut pages) => {
-                        page::use_fonts(&mut pages, &cx.text_system().all_font_names());
-                        v.pages = Some(pages);
+                match paper {
+                    Some(mut paper) => {
+                        paper.use_fonts(cx.text_system());
+                        v.paper = Some(paper);
                         v.search();
                         v.at = 0;
                         v.read_pictures(cx);
@@ -453,7 +477,7 @@ impl OfficeView {
         self.paged = !self.shows_pages(cx);
         self.as_pages = Some(self.paged);
         self.forget_pictures(cx);
-        self.pages = None;
+        self.paper = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
         if self.paged {
             self.read_pages(cx);
@@ -468,15 +492,41 @@ impl OfficeView {
     /// Reads the pictures of the text one after the other, off the interface thread; each is drawn as it comes, in the room that was
     /// kept for it.
     fn read_pictures(&mut self, cx: &mut Context<Self>) {
-        let pics: Vec<(usize, Picture)> = if let Some(pages) = &self.pages { page::pictures(pages) } else { self.pieces.iter().enumerate().filter_map(|(i, p)| if let Piece::Picture(pic) = p { Some((i, pic.clone())) } else { None }).collect() };
+        let pics: Vec<(usize, Picture)> = match &self.paper {
+            Some(Paper::Slides(s)) => return self.read_slide_pictures(s.pictures.clone(), slide::places(s), cx),
+            Some(Paper::Pages(p)) => page::pictures(p),
+            None => self.pieces.iter().enumerate().filter_map(|(i, p)| if let Piece::Picture(pic) = p { Some((i, pic.clone())) } else { None }).collect(),
+        };
         if pics.is_empty() {
             return;
         }
-        let (file, scale) = (self.file.clone(), picture_scale(pics.iter().map(|(_, p)| p)));
+        let (file, scale) = (self.file.clone(), picture_scale(pics.iter().map(|(_, p)| p.size)));
         self.reading = Some(cx.spawn(async move |this, cx| {
             for (i, pic) in pics {
                 let file = file.clone();
                 let img = cx.background_spawn(async move { decode_picture(&rf_win::docs::part(&file, &pic.part)?, &pic, scale) }).await;
+                let shown = this.update(cx, |v, cx| {
+                    v.pictures.insert(i, img);
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// [`OfficeView::read_pictures`] for slides: those in view first, whichever slide that is by then.
+    fn read_slide_pictures(&mut self, pics: Vec<rf_win::docs::slides::Picture>, on: Vec<Vec<usize>>, cx: &mut Context<Self>) {
+        let (file, scale) = (self.file.clone(), picture_scale(pics.iter().map(|p| p.size)));
+        let mut left: Vec<usize> = (0..pics.len()).collect();
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            while !left.is_empty() {
+                let Ok(slide) = this.update(cx, |v, _| if let Some(Paper::Slides(s)) = &v.paper { v.slide_in_view(s) } else { 0 }) else { return };
+                let Some(next) = slide::nearest(&left, &on, slide) else { return };
+                let i = left.remove(next);
+                let (file, pic) = (file.clone(), pics[i].clone());
+                let img = cx.background_spawn(async move { slide::picture(&file, &pic, scale) }).await;
                 let shown = this.update(cx, |v, cx| {
                     v.pictures.insert(i, img);
                     cx.notify();
@@ -515,7 +565,7 @@ impl OfficeView {
             self.csv = Some((text.clone(), ext.to_string()));
             self.file = PathBuf::new();
             self.forget_pictures(cx);
-            self.pages = None;
+            self.paper = None;
             self.sheets.clear();
             self.sheet_cols.clear();
             self.pieces.clear();
@@ -572,10 +622,8 @@ impl OfficeView {
                 }
             }
         }
-        for (_, i, block) in self.pages.iter().flat_map(page::all) {
-            if let rf_win::docs::word_page::Block::Para(para) = block {
-                add(&mut hits, 0, i, 0, 0, &para.text);
-            }
+        for (i, text) in self.paper.iter().flat_map(Paper::texts) {
+            add(&mut hits, 0, i, 0, 0, text);
         }
         for (i, piece) in self.pieces.iter().enumerate() {
             match piece {
@@ -606,6 +654,9 @@ impl OfficeView {
     /// Show the current match: its sheet, and (by `moves`) scrolled into view.
     fn go(&mut self, cx: &mut Context<Self>) {
         if let Some(hit) = self.hits.get(self.at) {
+            if let Some(s) = self.one_slide() {
+                self.slide = slide::slide_of(s, hit.piece);
+            }
             if self.sheet && hit.sheet != self.chosen {
                 self.chosen = hit.sheet;
                 self.scroll.set_offset(point(px(0.), px(0.)));
@@ -665,7 +716,7 @@ impl OfficeView {
         let new = still(self);
         let (view, off) = (self.view(), self.scroll.offset());
         let from = ZOOMS.iter().position(|s| *s == z).unwrap_or(ZOOM_100);
-        let x = if self.pages.is_some() { self.paper_offset(f32::from(off.x), from, zoom) } else { zoomed_offset(f32::from(off.x), view.0, (old.0, new.0), ZOOMS[zoom] / z) };
+        let x = if self.paper.is_some() { self.paper_offset(f32::from(off.x), from, zoom) } else { zoomed_offset(f32::from(off.x), view.0, (old.0, new.0), ZOOMS[zoom] / z) };
         self.scroll.set_offset(point(
             px(x),
             px(zoomed_offset(f32::from(off.y), view.1, (old.1, new.1), new.2 / old.2)),
@@ -904,6 +955,7 @@ impl OfficeView {
     /// The find box, the count of matches with the buttons to go through them, and the zoom.
     fn tools(&self, active: bool, cx: &mut Context<Self>) -> Div {
         let p = self.p;
+        let (slides, setting) = (matches!(self.paper, Some(Paper::Slides(_))), cx.global::<crate::settings::Settings>().preview_word_pages);
         let found = !self.hits.is_empty();
         let count = if self.needle.is_empty() {
             None
@@ -940,8 +992,10 @@ impl OfficeView {
                     .child(self.tool("office-next", L::ChevronDown, found, cx, |v, cx| v.step(1, cx)))
             })
             .child(div().flex_none().w(px(1.)).h(px(16.)).mx_1().bg(p.divider))
-            // a Word text as pages, or as text that fills the pane
-            .when(self.is_word(), |d| d.child(self.tool("office-as-pages", L::FileText, true, cx, |v, cx| v.turn_pages(cx)).when(self.pages.is_some(), |d| d.bg(p.hover))))
+            // a Word or PowerPoint file as pages, or as text that fills the pane. Slides are that already with the setting on: there
+            // is a button only to see them one at a time (the text of a presentation without its slides says little)
+            .when(self.has_pages() && !(slides && setting), |d| d.child(self.tool("office-as-pages", L::FileText, true, cx, |v, cx| v.turn_pages(cx)).when(self.paper.is_some(), |d| d.bg(p.hover))))
+            .when(slides, |d| d.child(self.tool("office-one-slide", L::Presentation, true, cx, |v, cx| v.turn_one(cx)).when(self.one, |d| d.bg(p.hover))))
             .child(self.tool("office-zoom-out", L::ZoomOut, self.zoom > 0, cx, |v, cx| v.zoom_by(-1, cx)))
             .child(
                 div()
@@ -1003,8 +1057,8 @@ impl OfficeView {
     }
 
     fn body(&self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(pages) = &self.pages {
-            return self.paper_body(pages, cx);
+        if let Some(paper) = &self.paper {
+            return self.paper_body(paper, cx);
         }
         let (p, z) = (&self.p, ZOOMS[self.zoom]);
         let marks = self.marks();
@@ -1107,6 +1161,18 @@ impl Render for OfficeView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
                 let k = &ev.keystroke;
+                // (not while typing in the find box, where they are the text's)
+                if v.one_slide().is_some() && !k.modifiers.modified() && v.focus.is_focused(window) {
+                    match k.key.as_str() {
+                        "left" | "up" | "pageup" => v.step_slide(-1, cx),
+                        "right" | "down" | "pagedown" => v.step_slide(1, cx),
+                        "home" => v.to_slide(0, cx),
+                        "end" => v.to_slide(isize::MAX, cx),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if !(k.modifiers.control || k.modifiers.platform) || k.modifiers.alt {
                     return;
                 }
@@ -1124,10 +1190,17 @@ impl Render for OfficeView {
                 canvas(|_, _, _| (), move |bounds, _, window, _| {
                     let (me, pinch) = (me.clone(), me.clone());
                     window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Capture || !ev.modifiers.control || !bounds.contains(&ev.position) {
+                        if phase != DispatchPhase::Capture || !bounds.contains(&ev.position) {
                             return;
                         }
                         let dy = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+                        if !ev.modifiers.control {
+                            let touchpad = matches!(ev.delta, ScrollDelta::Pixels(_));
+                            if me.update(cx, |v, cx| v.wheel_slide(dy, touchpad, cx)).unwrap_or(false) {
+                                cx.stop_propagation();
+                            }
+                            return;
+                        }
                         let _ = me.update(cx, |v, cx| {
                             v.zoom_turn += dy;
                             while v.zoom_turn.abs() >= ZOOM_TURN_PX {
@@ -1183,6 +1256,7 @@ impl Render for OfficeView {
                     .on_mouse_down(MouseButton::Left, cx.listener(|v, _, window, cx| window.focus(&v.focus, cx)))
                     .child(self.body(cx)),
             )
+            .when_some(self.one_slide().map(|s| self.slide_bar(s, cx)), |d, bar| d.child(bar))
             .when(cut, |d| d.child(div().flex_none().pt_1().text_xs().text_color(p.text_secondary).child(t!("Önizleme sayfanın yalnızca başını gösteriyor"))))
     }
 }
@@ -1645,8 +1719,8 @@ mod tests {
     #[test]
     fn many_pictures_are_kept_smaller() {
         let page = super::Picture { part: String::new(), size: (600.0, 800.0), crop: [0; 4] };
-        assert_eq!(super::picture_scale([&page].into_iter()), 2.0);
-        let many = super::picture_scale(std::iter::repeat_n(&page, 1000));
+        assert_eq!(super::picture_scale([page.size].into_iter()), 2.0);
+        let many = super::picture_scale(std::iter::repeat_n(page.size, 1000));
         assert!((many * many * 600.0 * 800.0 * 4.0 * 1000.0 - super::PICTURES_MAX).abs() < 1000.0, "{many}");
     }
 

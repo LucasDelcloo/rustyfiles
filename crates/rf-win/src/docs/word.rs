@@ -306,7 +306,7 @@ impl Word {
 }
 
 /// A number as a list shows it.
-fn number(n: usize, fmt: &str) -> String {
+pub(super) fn number(n: usize, fmt: &str) -> String {
     let letters = |a: u8| {
         // (after z come aa, bb, cc)
         let c = (a + ((n.max(1) - 1) % 26) as u8) as char;

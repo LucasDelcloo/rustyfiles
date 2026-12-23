@@ -68,6 +68,7 @@ pub struct Para {
     pub looks: Vec<(Range<usize>, Look)>,
     /// What stands before it in a list, in the room before `left`.
     pub label: String,
+    pub label_color: Option<u32>,
     /// The font and size of most of its text.
     pub font: String,
     pub size: f32,
@@ -461,6 +462,7 @@ impl Reader {
                         text,
                         looks,
                         label: if first { item.take().map(|i| if i.label.is_empty() { "•".to_string() } else { i.label }).unwrap_or_default() } else { String::new() },
+                        label_color: None,
                         font,
                         size,
                         line,

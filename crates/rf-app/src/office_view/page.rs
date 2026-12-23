@@ -13,7 +13,7 @@ use rf_win::docs::word_page::{Align, Anchor, Block, Look, Pages, Para, Table};
 use super::*;
 
 /// The room round a sheet of paper.
-const GAP: f32 = 14.0;
+pub(super) const GAP: f32 = 14.0;
 /// The room left and right of a cell's text (Word's own, 0.08 inch).
 const CELL: f32 = 7.2;
 const PAPER: u32 = 0xFFFFFF;
@@ -43,6 +43,47 @@ pub(super) fn all(pages: &Pages) -> Vec<(usize, usize, &Block)> {
     out
 }
 
+/// What is drawn as sheets of paper.
+pub(super) enum Paper {
+    Pages(Pages),
+    Slides(rf_win::docs::slides::Slides),
+}
+
+impl Paper {
+    fn width(&self) -> f32 {
+        match self {
+            Paper::Pages(p) => p.size.0,
+            Paper::Slides(s) => s.size.0,
+        }
+    }
+
+    /// Its paragraphs with their numbers.
+    pub(super) fn texts(&self) -> Vec<(usize, &str)> {
+        match self {
+            Paper::Pages(p) => all(p).into_iter().filter_map(|(_, n, b)| if let Block::Para(p) = b { Some((n, p.text.as_str())) } else { None }).collect(),
+            Paper::Slides(s) => slide::texts(s),
+        }
+    }
+
+    /// Gives every paragraph a font this PC has.
+    pub(super) fn use_fonts(&mut self, fonts: &TextSystem) {
+        let here = fonts.all_font_names().iter().map(|f| f.to_lowercase()).collect();
+        match self {
+            Paper::Pages(p) => use_fonts(p, &here),
+            Paper::Slides(s) => {
+                let mut known: HashMap<(String, char), f32> = HashMap::new();
+                let wide = |name: &str, c: char| {
+                    *known.entry((name.to_string(), c)).or_insert_with(|| {
+                        let id = fonts.resolve_font(&font(name.to_string()));
+                        fonts.advance(id, px(100.0), c).map_or(0.55, |s| f32::from(s.width) / 100.0)
+                    })
+                };
+                slide::use_fonts(s, |f| font_here(f, &here), wide)
+            }
+        }
+    }
+}
+
 /// The pictures of the pages, by their number, to be read as the reading view's are.
 pub(super) fn pictures(pages: &Pages) -> Vec<(usize, Picture)> {
     all(pages).into_iter().filter_map(|(_, n, b)| if let Block::Picture(p) = b { Some((n, Picture { part: p.part.clone(), size: p.size, crop: p.crop })) } else { None }).collect()
@@ -54,7 +95,7 @@ fn fit(view: f32, paper: f32) -> f32 {
 }
 
 /// The pages to draw, of pages this high under each other: those in view and a view's height round it.
-fn in_view(heights: impl Iterator<Item = f32>, top: f32, view: f32) -> Range<usize> {
+pub(super) fn in_view(heights: impl Iterator<Item = f32>, top: f32, view: f32) -> Range<usize> {
     let (mut y, mut from, mut to) = (GAP, None, 0);
     for (i, h) in heights.enumerate() {
         if y + h >= top - view && y <= top + 2.0 * view {
@@ -79,8 +120,7 @@ fn font_here(wanted: &str, here: &HashSet<String>) -> String {
     if like_book { "Times New Roman" } else { "Segoe UI" }.to_string()
 }
 
-/// Gives every paragraph a font this PC has.
-pub(super) fn use_fonts(pages: &mut Pages, here: &[String]) {
+fn use_fonts(pages: &mut Pages, here: &HashSet<String>) {
     fn walk(blocks: &mut [Block], here: &HashSet<String>) {
         for b in blocks {
             match b {
@@ -90,8 +130,7 @@ pub(super) fn use_fonts(pages: &mut Pages, here: &[String]) {
             }
         }
     }
-    let here = here.iter().map(|f| f.to_lowercase()).collect();
-    pages.pages.iter_mut().for_each(|p| walk(p, &here));
+    pages.pages.iter_mut().for_each(|p| walk(p, here));
 }
 
 fn emph(look: &Look) -> Emph {
@@ -99,18 +138,23 @@ fn emph(look: &Look) -> Emph {
     Emph { bold: look.bold, italic: look.italic, strike: look.strike, underline: look.underline, color: color(look.color), back: color(look.back) }
 }
 
-type Marks = HashMap<(usize, usize, usize, usize), Vec<(Range<usize>, bool)>>;
+pub(super) type Marks = HashMap<(usize, usize, usize, usize), Vec<(Range<usize>, bool)>>;
 
 impl OfficeView {
     /// How many pixels a pixel of paper is drawn as; None before the view has a size.
-    fn paper_scale(&self, zoom: usize) -> Option<f32> {
-        let width = f32::from(self.scroll.bounds().size.width);
-        self.pages.as_ref().filter(|_| width > 0.0).map(|p| fit(width, p.size.0) * ZOOMS[zoom])
+    pub(super) fn paper_scale(&self, zoom: usize) -> Option<f32> {
+        let (width, height) = (f32::from(self.scroll.bounds().size.width), f32::from(self.scroll.bounds().size.height));
+        self.paper.as_ref().filter(|_| width > 0.0).map(|p| {
+            let k = fit(width, p.width());
+            // (a slide shown alone is seen whole)
+            let k = self.one_slide().map_or(k, |s| k.min(((height - 2.0 * GAP) / s.size.1).max(0.05)));
+            k * ZOOMS[zoom]
+        })
     }
 
     /// How wide what scrolls is at a zoom step.
     fn paper_room(&self, zoom: usize) -> f32 {
-        let paper = self.pages.as_ref().map_or(0.0, |p| p.size.0);
+        let paper = self.paper.as_ref().map_or(0.0, Paper::width);
         (paper * self.paper_scale(zoom).unwrap_or(1.0) + 2.0 * GAP + BAR).max(f32::from(self.scroll.bounds().size.width))
     }
 
@@ -120,67 +164,21 @@ impl OfficeView {
         if old <= view { ((view - new) / 2.0).min(0.0) } else { zoomed_offset(off, view, (0.0, 0.0), new / old).max(view - new) }
     }
 
-    pub(super) fn paper_body(&self, pages: &Pages, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn paper_body(&self, paper: &Paper, cx: &mut Context<Self>) -> AnyElement {
         let marks = self.marks();
         let mut col = v_flex().w(px(self.paper_room(self.zoom))).items_center().gap(px(GAP)).py(px(GAP));
-        if let Some(k) = self.paper_scale(self.zoom) {
-            let heights = self.heights.borrow().clone();
-            let high = |i: usize| heights.get(i).copied().unwrap_or(0.0).max(pages.size.1) * k;
-            let view = f32::from(self.scroll.bounds().size.height);
-            let shown = in_view((0..pages.pages.len()).map(high), -f32::from(self.scroll.offset().y), view);
-            // (the page of the current match is drawn wherever it is: the match brings itself into view)
-            let hit = self.hits.get(self.at).map(|h| h.piece);
-            let mut n = 0;
-            for (i, blocks) in pages.pages.iter().enumerate() {
-                let first = n;
-                each(blocks, &mut n, &mut |_, _| {});
-                let sheet = div().flex_none().w(px(pages.size.0 * k)).bg(rgb(PAPER)).shadow_md();
-                if !shown.contains(&i) && !hit.is_some_and(|h| (first..n).contains(&h)) {
-                    col = col.child(sheet.h(px(high(i))));
-                    continue;
-                }
-                let [l, t, r, b] = pages.margins.map(|m| px(m * k));
-                let known = self.heights.clone();
-                let me = cx.entity().downgrade();
-                let mut at = first;
-                col = col.child(
-                    sheet
-                        .relative()
-                        .min_h(px(pages.size.1 * k))
-                        .pl(l)
-                        .pt(t)
-                        .pr(r)
-                        .pb(b)
-                        .text_color(rgb(INK))
-                        // a sheet with more on it than Word had is longer: how long is known once it is drawn
-                        .child(
-                            canvas(
-                                move |bounds, window, _| {
-                                    let h = f32::from(bounds.size.height) / k;
-                                    let mut known = known.borrow_mut();
-                                    if known.len() <= i {
-                                        known.resize(i + 1, 0.0);
-                                    }
-                                    if (known[i] - h).abs() > 1.0 {
-                                        known[i] = h;
-                                        window.on_next_frame(move |_, cx| {
-                                            let _ = me.update(cx, |_, cx| cx.notify());
-                                        });
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full(),
-                        )
-                        .child(self.paper_blocks(blocks, k, &mut at, &marks)),
-                );
-            }
+        let one = self.one_slide().is_some();
+        if one {
+            col = col.min_h_full().justify_center();
         }
-        // the width of the view decides the size of the paper: another width is another drawing
-        let (me, width) = (cx.entity().downgrade(), self.scroll.bounds().size.width);
+        if let Some(k) = self.paper_scale(self.zoom) {
+            col = match paper {
+                Paper::Pages(p) => col.children(self.page_sheets(p, k, &marks, cx)),
+                Paper::Slides(s) => col.children(self.slide_sheets(s, k, &marks)),
+            };
+        }
+        // the width of the view decides the size of the paper: another width is another drawing (and another height, for a slide shown alone)
+        let (me, size) = (cx.entity().downgrade(), self.scroll.bounds().size);
         let back = if self.p.content_bg.a > 0.9 { self.p.text.opacity(0.1) } else { self.p.hover };
         div()
             .relative()
@@ -192,7 +190,7 @@ impl OfficeView {
             .child(
                 canvas(
                     move |bounds, window, _| {
-                        if bounds.size.width != width {
+                        if bounds.size.width != size.width || (one && bounds.size.height != size.height) {
                             window.on_next_frame(move |_, cx| {
                                 let _ = me.update(cx, |_, cx| cx.notify());
                             });
@@ -209,6 +207,65 @@ impl OfficeView {
             .child(Scrollbar::vertical("office-pages-y", &self.scroll, ScrollbarMode::Always).ink(self.p.text_secondary))
             .child(Scrollbar::horizontal("office-pages-x", &self.scroll, crate::folder_view::scrollbar_mode()).ink(self.p.text_secondary))
             .into_any_element()
+    }
+
+    fn page_sheets(&self, pages: &Pages, k: f32, marks: &Marks, cx: &mut Context<Self>) -> Vec<Div> {
+        let mut sheets = Vec::with_capacity(pages.pages.len());
+        let heights = self.heights.borrow().clone();
+        let high = |i: usize| heights.get(i).copied().unwrap_or(0.0).max(pages.size.1) * k;
+        let view = f32::from(self.scroll.bounds().size.height);
+        let shown = in_view((0..pages.pages.len()).map(high), -f32::from(self.scroll.offset().y), view);
+        // (the page of the current match is drawn wherever it is: the match brings itself into view)
+        let hit = self.hits.get(self.at).map(|h| h.piece);
+        let mut n = 0;
+        for (i, blocks) in pages.pages.iter().enumerate() {
+            let first = n;
+            each(blocks, &mut n, &mut |_, _| {});
+            let sheet = div().flex_none().w(px(pages.size.0 * k)).bg(rgb(PAPER)).shadow_md();
+            if !shown.contains(&i) && !hit.is_some_and(|h| (first..n).contains(&h)) {
+                sheets.push(sheet.h(px(high(i))));
+                continue;
+            }
+            let [l, t, r, b] = pages.margins.map(|m| px(m * k));
+            let known = self.heights.clone();
+            let me = cx.entity().downgrade();
+            let mut at = first;
+            sheets.push(
+                sheet
+                    .relative()
+                    .min_h(px(pages.size.1 * k))
+                    .pl(l)
+                    .pt(t)
+                    .pr(r)
+                    .pb(b)
+                    .text_color(rgb(INK))
+                    // a sheet with more on it than Word had is longer: how long is known once it is drawn
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                let h = f32::from(bounds.size.height) / k;
+                                let mut known = known.borrow_mut();
+                                if known.len() <= i {
+                                    known.resize(i + 1, 0.0);
+                                }
+                                if (known[i] - h).abs() > 1.0 {
+                                    known[i] = h;
+                                    window.on_next_frame(move |_, cx| {
+                                        let _ = me.update(cx, |_, cx| cx.notify());
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
+                    .child(self.paper_blocks(blocks, k, &mut at, marks)),
+            );
+        }
+        sheets
     }
 
     fn paper_blocks(&self, blocks: &[Block], k: f32, n: &mut usize, marks: &Marks) -> Div {
@@ -230,7 +287,7 @@ impl OfficeView {
         col
     }
 
-    fn paper_para(&self, para: &Para, k: f32, n: usize, marks: &Marks) -> Div {
+    pub(super) fn paper_para(&self, para: &Para, k: f32, n: usize, marks: &Marks) -> Div {
         let looks: Vec<_> = para.looks.iter().map(|(r, l)| (r.clone(), emph(l))).collect();
         // (a line that starts further in than the others cannot be drawn: all start where the text does)
         let hang = para.first.min(0.0);
@@ -251,7 +308,7 @@ impl OfficeView {
             .line_height(px(para.line * k))
             .font_family(para.font.clone())
             .when_some(para.fill, |d, c| d.bg(rgb(c)))
-            .when(!para.label.is_empty(), |d| d.child(div().flex_none().min_w(px(-hang * k)).pr(px(4.0 * k)).child(para.label.clone())))
+            .when(!para.label.is_empty(), |d| d.child(div().flex_none().min_w(px(-hang * k)).pr(px(4.0 * k)).when_some(para.label_color, |d, c| d.text_color(rgb(c))).child(para.label.clone())))
             .child(
                 div()
                     .flex_1()
@@ -301,7 +358,7 @@ impl OfficeView {
 }
 
 /// How thick a line is drawn: a thin one stays seen on a small page.
-fn thick(line: f32, k: f32) -> f32 {
+pub(super) fn thick(line: f32, k: f32) -> f32 {
     (line * k).max(0.75)
 }
 

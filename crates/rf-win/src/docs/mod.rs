@@ -6,6 +6,7 @@
 
 pub mod binary;
 mod numfmt;
+pub mod slides;
 mod word;
 pub mod word_page;
 

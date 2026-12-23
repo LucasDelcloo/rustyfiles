@@ -1812,7 +1812,8 @@ pub struct Settings {
     /// The Office text rustyfiles reads is drawn dark on light, like a page, whatever the app's theme (on by default: a sheet or
     /// a letter reads as on paper).
     pub preview_office_light: bool,
-    /// The Word text rustyfiles reads is drawn as pages, with the document's own fonts and margins (off: as text that fills the pane).
+    /// The Word and PowerPoint files rustyfiles reads are drawn as pages, with their own fonts, colours and pictures (off: as text that
+    /// fills the pane).
     /// The button in the preview turns one text over without changing this.
     pub preview_word_pages: bool,
     /// Folder sizes also on network drives and shares (a discussion of 2026-11-30: off keeps the network quiet while local folders
