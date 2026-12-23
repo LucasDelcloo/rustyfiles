@@ -2,7 +2,7 @@
 //! presentation's design. What a slide leaves out it takes from its layout, the layout from its master, and the master from the
 //! theme, so those are read too, and what they draw themselves (a band, a logo) stands behind the slide's own shapes.
 //!
-//! For a preview: no animation, no shadow, and a chart is only told of (`Source::None`).
+//! For a preview: no animation, no shadow.
 //!
 //! All measures are in pixels of 1/96 inch, colours 0xRRGGBBAA.
 
@@ -16,6 +16,7 @@ pub use super::word_page::Anchor;
 use super::word_page::{Align, Look, Para};
 use super::{attr, child, open_zip, zip_text};
 
+mod chart;
 mod color;
 mod form;
 
@@ -729,6 +730,10 @@ impl<'a> Reader<'a> {
             }
             return;
         }
+        if let Some(shapes) = find("chart").and_then(|c| rel(c, "id")).and_then(|id| s.rels.get(id)).cloned().and_then(|part| self.chart(&part, d, at, size)) {
+            out.extend(shapes);
+            return;
+        }
         let p = self.keep(Picture { source: Source::None, size, crop: [0; 4], turn: 0.0, flip: (false, false), duotone: None, alpha: 255, ellipse: false });
         out.push(Shape { at, size, picture: Some(p), ..Shape::default() });
     }
@@ -1173,7 +1178,7 @@ fn arrow_head(end: Node, steps: &[Step], line: &Line, last: bool) -> Option<Outl
 /// The slides of a PowerPoint file; None when it cannot be read.
 pub fn slides(path: &Path) -> Option<Slides> {
     let mut zip = open_zip(path).ok()?;
-    let wanted = |n: &str| (n.ends_with(".xml") || n.ends_with(".rels")) && ["ppt/presentation.xml", "ppt/tableStyles.xml", "ppt/_rels/", "ppt/slides/", "ppt/slideLayouts/", "ppt/slideMasters/", "ppt/theme/", "ppt/diagrams/"].iter().any(|p| n.starts_with(p));
+    let wanted = |n: &str| (n.ends_with(".xml") || n.ends_with(".rels")) && ["ppt/presentation.xml", "ppt/tableStyles.xml", "ppt/_rels/", "ppt/slides/", "ppt/slideLayouts/", "ppt/slideMasters/", "ppt/theme/", "ppt/diagrams/", "ppt/charts/chart"].iter().any(|p| n.starts_with(p));
     let names: Vec<String> = zip.file_names().filter_map(|n| Some(n.ok()?.into_owned())).filter(|n| wanted(n)).collect();
     let mut files = HashMap::new();
     let mut size = 0;
@@ -1220,6 +1225,9 @@ mod tests {
     }
 
     /// A presentation of one layout and one master with these shapes on its slide.
+    const CHART: &str = r#"<c:chartSpace xmlns:c="c" xmlns:a="a"><c:chart><c:plotArea><c:pieChart><c:ser><c:idx val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Bikes</c:v></c:pt></c:strCache></c:strRef></c:cat>
+        <c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:pieChart></c:plotArea><c:legend/></c:chart></c:chartSpace>"#;
+
     fn deck(name: &str, slide: &str, layout: &str, master: &str) -> Slides {
         let p = tmp(name);
         let xml = |tag: &str, shapes: &str, more: &str| format!(r#"<p:{tag} xmlns:p="p" xmlns:a="a" xmlns:r="{RELS}" xmlns:mc="mc"><p:cSld>{}<p:spTree>{shapes}</p:spTree></p:cSld>{more}</p:{tag}>"#, if tag == "sldMaster" { r#"<p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></p:bgPr></p:bg>"# } else { "" });
@@ -1238,7 +1246,8 @@ mod tests {
                 ("ppt/slides/slide1.xml", &xml("sld", "", "")),
                 ("ppt/slides/_rels/slide1.xml.rels", &rels(&[("rId1", "../slideLayouts/slideLayout1.xml")])),
                 ("ppt/slides/slide2.xml", &xml("sld", slide, "")),
-                ("ppt/slides/_rels/slide2.xml.rels", &rels(&[("rId1", "../slideLayouts/slideLayout1.xml"), ("rId2", "../media/image1.png")])),
+                ("ppt/slides/_rels/slide2.xml.rels", &rels(&[("rId1", "../slideLayouts/slideLayout1.xml"), ("rId2", "../media/image1.png"), ("rId4", "../charts/chart1.xml")])),
+                ("ppt/charts/chart1.xml", CHART),
                 ("ppt/slideLayouts/slideLayout1.xml", &xml("sldLayout", layout, "")),
                 ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", &rels(&[("rId1", "../slideMasters/slideMaster1.xml")])),
                 ("ppt/slideMasters/slideMaster1.xml", &xml("sldMaster", master, styles)),
@@ -1360,6 +1369,20 @@ mod tests {
         assert_eq!((s.pictures[0].source.clone(), s.pictures[0].size), (Source::Part("ppt/media/image1.png".into()), (80.0, 60.0)));
         assert_eq!(s.pictures[1].crop, [10_000, 0, 0, 0]);
         assert_eq!(s.slides[0].shapes[2].picture, Some(0));
+    }
+
+    /// A chart is drawn from its own part; one that is not known stays an empty box.
+    #[test]
+    fn a_chart_is_drawn_where_it_stands() {
+        let frame = |id: &str, y: i32| format!(r#"<p:graphicFrame><p:xfrm>{}</p:xfrm><a:graphic><a:graphicData uri="chart"><c:chart xmlns:c="c" r:id="{id}"/></a:graphicData></a:graphic></p:graphicFrame>"#, at(20, y, 300, 200));
+        let s = deck("chart.pptx", &(frame("rId4", 30) + &frame("rId9", 240)), "", "");
+        let shapes = &s.slides[0].shapes;
+        assert_eq!((shapes[0].at, shapes[0].size, shapes[0].picture), ((20.0, 30.0), (300.0, 200.0), None));
+        // (in the colours of the theme, with the name of its part)
+        assert!(shapes[0].outlines.iter().any(|o| o.fill == Some(Fill::Color(0x156082FF))));
+        assert!(shapes.iter().filter_map(|s| s.text.as_ref()).any(|t| t.paras[0].text == "Bikes"));
+        let last = shapes.last().unwrap();
+        assert_eq!((last.at, last.picture.map(|p| s.pictures[p].source.clone())), ((20.0, 240.0), Some(Source::None)));
     }
 
     #[test]
