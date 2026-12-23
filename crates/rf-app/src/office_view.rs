@@ -162,8 +162,11 @@ fn decode_picture(bytes: &[u8], pic: &Picture, scale: f32) -> Option<Arc<RenderI
     let part = |side: u64, from: u64, to: u64| ((side * from / 100_000) as u32, (side * (100_000 - from - to) / 100_000).max(1) as u32);
     let ((x, cw), (y, ch)) = (part(w, l, r), part(h, t, b));
     let img = if pic.crop == [0; 4] { img } else { img.crop_imm(x, y, cw, ch) };
-    let want = |side: f32, has: u32| ((side * scale).round() as u32).clamp(1, has.max(1));
-    let (tw, th) = (want(pic.size.0, img.width()), want(pic.size.1, img.height()));
+    // (no more pixels than the file has, but always in the shape it has on the page: GPUI draws a picture in its own shape, and one cut
+    // down side by side ran over the text under it)
+    let scale = scale.min((img.width() as f32 / pic.size.0).max(img.height() as f32 / pic.size.1));
+    let want = |side: f32| ((side * scale).round() as u32).max(1);
+    let (tw, th) = (want(pic.size.0), want(pic.size.1));
     let mut buf = if (tw, th) == (img.width(), img.height()) { img } else { img.resize_exact(tw, th, image::imageops::FilterType::Triangle) }.to_rgba8();
     crate::icon_theme::to_bgra(buf.as_mut());
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
@@ -1627,6 +1630,16 @@ mod tests {
         assert_eq!((shown.size(0).width.0, shown.size(0).height.0), (100, 50));
         assert_eq!(&shown.as_bytes(0).unwrap()[..4], [255, 0, 0, 255], "the right half, blue, as GPUI wants it: blue first");
         assert!(super::decode_picture(b"an EMF drawing", &pic, 2.0).is_none());
+    }
+
+    /// A picture stretched on its page keeps that shape, also when its file has too few pixels for it: GPUI draws it in the shape it has.
+    #[test]
+    fn a_stretched_picture_keeps_the_shape_of_its_page() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(200, 100).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let pic = super::Picture { part: String::new(), size: (100.0, 100.0), crop: [0; 4] };
+        let shape = |scale| super::decode_picture(png.get_ref(), &pic, scale).map(|i| (i.size(0).width.0, i.size(0).height.0));
+        assert_eq!((shape(0.5), shape(4.0)), (Some((50, 50)), Some((200, 200))));
     }
 
     #[test]
