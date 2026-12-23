@@ -49,19 +49,19 @@ pub fn size_cache() -> &'static rf_win::foldersize::FolderSizeCache {
 
 #[derive(Clone)]
 enum PreviewText {
-    Plain(SharedString),
+    /// A CSV file, drawn as an Excel sheet.
+    Csv(SharedString),
     Markdown(rf_ui::text::Markdown),
     /// The Markdown `rf_win::docs` made of an Office file, drawn by `office_view`.
     Office(SharedString),
 }
 
 impl PreviewText {
-    /// The text of an Office file read here, or of a CSV file, which is drawn as an Excel sheet: `table_or_office` draws both.
-    fn in_office_view(&self, e: &Entry) -> Option<&SharedString> {
+    /// The text of an Office file read here or of a CSV file: `table_or_office` draws both.
+    fn in_office_view(&self) -> Option<&SharedString> {
         match self {
-            Self::Office(t) => Some(t),
-            Self::Plain(t) if is_table(e) => Some(t),
-            _ => None,
+            Self::Csv(t) | Self::Office(t) => Some(t),
+            Self::Markdown(_) => None,
         }
     }
 }
@@ -69,9 +69,8 @@ impl PreviewText {
 pub struct Preview {
     target: Option<(PathBuf, Entry)>,
     text: Option<(PathBuf, PreviewText)>,
-    /// The code colours of the text above, made off the UI thread by the same highlighter the Space preview uses
-    /// (issue 3679). None while they are on their way and for a file that is not code.
-    spans: Option<(PathBuf, std::sync::Arc<crate::look::viewers::text::Spans>)>,
+    /// A text or code file in DirectLook's text viewer: its lines are there at once, the whole file, and the colours follow.
+    code: Option<(PathBuf, Entity<crate::look::viewers::text::TextView>)>,
     folder_size: Option<(PathBuf, Option<rf_win::foldersize::FolderSize>)>,
     /// Media/document properties (duration, resolution, …) for the current target.
     media: Option<(PathBuf, Vec<(&'static str, String)>)>,
@@ -343,7 +342,7 @@ impl Preview {
         Self {
             target: None,
             text: None,
-            spans: None,
+            code: None,
             folder_size: None,
             media: None,
             _media_task: None,
@@ -468,9 +467,12 @@ impl Preview {
                     .size_full(),
                 )
                 .into_any_element()
+        } else if let Some(code) = self.code_of(&path) {
+            self.hide_host();
+            div().size_full().overflow_hidden().rounded(theme::RADIUS_SM).bg(p.content_bg).child(code).into_any_element()
         } else if let Some(text) = text {
             self.hide_host();
-            let office = text.in_office_view(&e).is_some();
+            let office = text.in_office_view().is_some();
             let paper = office.then(|| Self::office_palette(&p, cx)).flatten();
             div()
                 .id("ql-text")
@@ -485,9 +487,7 @@ impl Preview {
                 .text_sm()
                 .map(|d| match text {
                     PreviewText::Markdown(doc) => doc.in_pane(d, window),
-                    PreviewText::Plain(t) if !office => d.font_family("Cascadia Mono")
-                        .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
-                    PreviewText::Plain(t) | PreviewText::Office(t) => d.child(table_or_office("ql-office", &path, &t, &e, paper.as_ref().unwrap_or(&p), 14.0, window, cx)),
+                    PreviewText::Csv(t) | PreviewText::Office(t) => d.child(table_or_office("ql-office", &path, &t, &e, paper.as_ref().unwrap_or(&p), 14.0, window, cx)),
                 })
                 .into_any_element()
         } else {
@@ -1180,7 +1180,7 @@ impl Preview {
         self._autoplay_task = None;
         self._task = None;
         self.ts_video = None;
-        self.spans = None;
+        self.code = None;
         self.media = None;
         self._media_task = None;
         self.extra = None;
@@ -1336,56 +1336,55 @@ impl Preview {
                 let read = cx.background_spawn(async move {
                     let real = if p2.exists() { Some(p2.clone()) } else { crate::archive_view::real_copy(&p2) };
                     match real {
-                        Some(r) if crate::video_thumb::is_video_file(&r) => (true, None, None),
-                        Some(r) => {
-                            let text = read_text_head(&r);
-                            let spans = text.as_deref().and_then(|t| crate::look::viewers::text::syntax_highlight(&p2, t, dark));
-                            (false, text, spans)
-                        }
-                        None => (false, None, None),
+                        Some(r) if crate::video_thumb::is_video_file(&r) => (true, None),
+                        real => (false, real.and_then(|r| crate::look::viewers::text::open_for_pane(&r))),
                     }
                 });
                 self._task = Some(cx.spawn(async move |this, cx| {
-                    let (is_video, text, spans) = read.await;
+                    let (is_video, file) = read.await;
                     let _ = this.update(cx, |v, cx| {
                         v.ts_video = Some((path.clone(), is_video));
-                        v.text = text.map(|t| (path.clone(), PreviewText::Plain(t.into())));
-                        v.spans = spans.map(|s| (path, std::sync::Arc::new(s)));
+                        v.show_code(path, file, dark, cx);
+                        cx.notify();
+                    });
+                }));
+            // (a file without an extension, a `Dockerfile` or a `LICENSE`, too: `open_for_pane` looks whether it is text)
+            } else if !e.is_dir() && (is_text_like(e) || e.ext.is_empty()) && !is_markdown(e) && !is_table(e) && e.size > 0 && !e.is_cloud_placeholder() && (!in_archive || e.size <= crate::archive_view::PREVIEW_EXTRACT_MAX) {
+                let path = path.clone();
+                let p2 = path.clone();
+                let read = cx.background_spawn(async move {
+                    // inside an archive: the extracted copy (small members only)
+                    let real = if p2.exists() { Some(p2.clone()) } else { crate::archive_view::real_copy(&p2) };
+                    real.and_then(|r| crate::look::viewers::text::open_for_pane(&r))
+                });
+                self._task = Some(cx.spawn(async move |this, cx| {
+                    let file = read.await;
+                    let _ = this.update(cx, |v, cx| {
+                        v.show_code(path, file, dark, cx);
                         cx.notify();
                     });
                 }));
             } else if !e.is_dir() && is_text_like(e) && e.size > 0 && !e.is_cloud_placeholder() && (!in_archive || e.size <= crate::archive_view::PREVIEW_EXTRACT_MAX) {
                 let path = path.clone();
                 let p2 = path.clone();
-                let md = is_markdown(e);
                 let table = is_table(e);
                 let read = cx.background_spawn(async move {
                     // inside an archive: the extracted copy (small members only)
                     let real = if p2.exists() { Some(p2.clone()) } else { crate::archive_view::real_copy(&p2) };
                     // a CSV file whole, not its first 400 lines: it is drawn as a sheet, only the rows in view built (`table_or_office`)
                     if table {
-                        return real.and_then(|r| crate::look::viewers::csv::read_text(&r).ok()).map(|(t, _)| (PreviewText::Plain(t.into()), None));
+                        return real.and_then(|r| crate::look::viewers::csv::read_text(&r).ok()).map(|(t, _)| PreviewText::Csv(t.into()));
                     }
                     // (Markdown without HTML blocks: they close the app, see `html_blocks_as_text`; GitHub's alerts as titled quotes,
                     // as DirectLook shows them, Discord 2026-12-09)
                     real.and_then(|r| read_text_head(&r)).map(|t| {
-                        if md {
-                            (PreviewText::Markdown(crate::look::viewers::markdown::parse(&t)), None)
-                        } else {
-                            let spans = crate::look::viewers::text::syntax_highlight(&p2, &t, dark);
-                            (PreviewText::Plain(t.into()), spans)
-                        }
+                        PreviewText::Markdown(crate::look::viewers::markdown::parse(&t))
                     })
                 });
                 self._task = Some(cx.spawn(async move |this, cx| {
                     let text = read.await;
                     let _ = this.update(cx, |v, cx| {
-                        let (text, spans) = match text {
-                            Some((t, s)) => (Some(t), s),
-                            None => (None, None),
-                        };
-                        v.text = text.map(|t| (path.clone(), t));
-                        v.spans = spans.map(|s| (path, std::sync::Arc::new(s)));
+                        v.text = text.map(|t| (path, t));
                         cx.notify();
                     });
                 }));
@@ -1396,6 +1395,21 @@ impl Preview {
 }
 
 impl Preview {
+    /// The text viewer for the file `path`, once it is opened (`file`; None when it is not text after all).
+    fn show_code(&mut self, path: PathBuf, file: Option<(rf_core::textload::TextFile, crate::look::config::LookSettings)>, dark: bool, cx: &mut Context<Self>) {
+        self.code = file.map(|file| (path, cx.new(|cx| crate::look::viewers::text::TextView::in_pane(file, dark, cx))));
+    }
+
+    /// The text viewer of `path`, when it is a text or code file that is open.
+    fn code_of(&self, path: &Path) -> Option<Entity<crate::look::viewers::text::TextView>> {
+        self.code.as_ref().filter(|(cp, _)| cp == path).map(|(_, v)| v.clone())
+    }
+
+    /// The pane shows the text of `path`: as Markdown, a sheet or a document (`text`), or in the text viewer (`code`).
+    fn shows_text(&self, path: &Path) -> bool {
+        self.text.as_ref().is_some_and(|(tp, _)| tp == path) || self.code_of(path).is_some()
+    }
+
     /// Walks `path` for the pane's folder size, on a background thread (the shared size cache); a newer target stops it.
     fn start_folder_size(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1479,35 +1493,7 @@ pub(crate) fn item_property_rows(
     rows
 }
 
-/// The text of the pane with its code colours, from the same highlighter the Space preview uses (issue 3679: the pane showed
-/// a code file as plain text while the Space preview coloured it). Plain text and text with right to left letters keep the
-/// plain drawing: its right to left rows are laid out by rf-ui, which knows nothing of the colours.
-fn code_text(text: &SharedString, spans: Option<&crate::look::viewers::text::Spans>, window: &Window, cx: &App) -> AnyElement {
-    let Some(spans) = spans.filter(|s| !s.is_empty()) else {
-        return rf_ui::text::plain_text(text, window, cx);
-    };
-    if crate::rtl::has_rtl(text) {
-        return rf_ui::text::plain_text(text, window, cx);
-    }
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .children(text.lines().enumerate().map(|(i, line)| {
-            let raw = spans.get(i).cloned().unwrap_or_default();
-            let (line, raw) = crate::look::viewers::text::expand_tabs(line, &raw);
-            let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = raw
-                .into_iter()
-                .filter(|(r, _)| r.end <= line.len() && line.is_char_boundary(r.start) && line.is_char_boundary(r.end))
-                .map(|(r, c)| (r, HighlightStyle { color: Some(rgb(c).into()), ..Default::default() }))
-                .collect();
-            // (an empty line keeps its height)
-            let shown = if line.is_empty() { " ".to_string() } else { line };
-            div().child(StyledText::new(shown).with_highlights(highlights)).into_any_element()
-        }))
-        .into_any_element()
-}
-
+/// The beginning of a Markdown file.
 fn read_text_head(path: &Path) -> Option<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
@@ -1718,7 +1704,7 @@ impl Preview {
         // rustyfiles Discord: "full half of the screen view would make it work like Windows"); a text or an archive's list below
         // keeps the fixed sizes.
         let fill = !cx.global::<crate::settings::Settings>().preview_details
-            && !self.text.as_ref().is_some_and(|(tp, _)| *tp == path)
+            && !self.shows_text(&path)
             && !self.extra.as_ref().is_some_and(|(xp, _)| *xp == path);
         // The picture's height at the right: dragged from the line under it (issue 1133); a document page starts taller than a picture.
         let picture_default = if handler { rf_core::previewpane::PICTURE_HANDLER_DEFAULT_H } else { rf_core::previewpane::PICTURE_DEFAULT_H };
@@ -1807,7 +1793,8 @@ impl Preview {
         // a text file whose text is shown: no big type icon above it, the text takes the room (issue 800)
         // (as is an Office file's text read by rustyfiles: in the place of the page its handler would have drawn)
         let read_by_us = self.read_by_us(&path);
-        let text_only = !playable && (!icons::has_thumbnail(&e) || read_by_us) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
+        // (and TypeScript: a `.ts` can be a video by its type, and once its text is there it is none)
+        let text_only = !playable && (!icons::has_thumbnail(&e) || read_by_us || self.code_of(&path).is_some()) && self.shows_text(&path);
         // A horizontal line under the picture starts a drag that makes the picture taller or shorter (issue 1133). Where the picture
         // fills the pane (no file details) there is no line: it already takes the pane's whole height.
         let resizable_picture = !fill && !text_only;
@@ -1840,7 +1827,7 @@ impl Preview {
 
         if let Some((tp, text)) = &self.text {
             if *tp == path {
-                if let Some(text) = text.in_office_view(&e) {
+                if let Some(text) = text.in_office_view() {
                     // an Office file read here (a workbook can be 16 sheets of 500 rows) is drawn by `office_view`, which scrolls,
                     // finds and zooms by itself, in a box as tall as the pane has room for: the file's details stay in sight under
                     // it and the pane does not scroll as well (the user: "no double scrolling, and always the file info under it");
@@ -1876,12 +1863,15 @@ impl Preview {
                             .text_xs()
                             .map(|d| match text {
                                 PreviewText::Markdown(doc) => doc.in_pane(d, window),
-                                PreviewText::Plain(t) | PreviewText::Office(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
-                                    .child(code_text(t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
+                                PreviewText::Csv(_) | PreviewText::Office(_) => d,
                             }),
                     );
                 }
             }
+        }
+        if let Some(code) = self.code_of(&path) {
+            // (as tall as the pane has room for, as an Office file's text above: it scrolls by itself, and the details stay in sight)
+            col = col.child(div().flex_1().w_full().min_h(px(220.)).overflow_hidden().rounded(theme::RADIUS_SM).bg(p.tile_bg).border_1().border_color(p.border).child(code));
         }
         if let Some((xp, x)) = &self.extra {
             if *xp == path {

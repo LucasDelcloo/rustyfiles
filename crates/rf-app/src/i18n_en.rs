@@ -1250,6 +1250,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Açılıyor…", "Opening…"),
     ("Önizleme sayfanın yalnızca başını gösteriyor", "The preview shows only the start of this sheet"),
     ("Metinde ara", "Find in text"),
+    // (written in English in both places, the Turkish is the maintainer's to give)
+    ("The preview shows only the start of this file, Space shows all of it", "The preview shows only the start of this file, Space shows all of it"),
     ("Bulunamadı", "No matches"),
     ("İnternetten indirildiği için Office önizleme göstermiyor; metnini rustyfiles okudu.", "Office shows no preview of a file downloaded from the internet; rustyfiles read its text instead."),
     ("Dosya araması kapalı: Ayarlar'da ad dizinini açın", "File search is off: turn on the name index in Settings"),
