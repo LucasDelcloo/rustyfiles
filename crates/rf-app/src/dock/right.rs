@@ -23,10 +23,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::clock::{self, ClockLines};
 use rf_win::dock::monitors::Content;
 use rf_win::dock::panel as geo;
@@ -797,7 +796,7 @@ fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
         .active(move |s| s.bg(pressed));
     if let Some(snap) = snap.filter(|_| block) {
         let button = if battery_block_wide(cx) { button.w(px(plan::BATTERY_BLOCK_BUTTON * k)) } else { button };
-        return button.child(battery_level_block(&super::cc_model::battery_block(&snap), pal, k)).into_any_element();
+        return button.child(battery_level_block(&super::cc_model::battery_block(&snap, super::sysstate::charge_limited(cx)), pal, k)).into_any_element();
     }
     let Some(snap) = snap.filter(|_| level) else {
         let Some(badge) = badge else { return icon_button("dock-battery", icon, pal, k).into_any_element() };
@@ -808,7 +807,7 @@ fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
     let held = super::cc_model::battery_held(&snap, super::sysstate::charge_limited(cx));
     let tone = if held { super::cc_model::BatteryTone::Plain } else { super::cc_model::battery_tone(&snap) };
     let color: gpui::Hsla = match tone {
-        super::cc_model::BatteryTone::Plain => pal.text().hsla(),
+        super::cc_model::BatteryTone::Plain | super::cc_model::BatteryTone::Protected => pal.text().hsla(),
         super::cc_model::BatteryTone::Charging => gpui::rgb(0x3fb950).into(),
         super::cc_model::BatteryTone::Low => gpui::rgb(0xf0a030).into(),
         super::cc_model::BatteryTone::Critical => gpui::rgb(0xf0504a).into(),
@@ -842,6 +841,7 @@ fn battery_level_block(b: &super::cc_model::BatteryBlock, pal: Palette, k: f32) 
     let fill: Hsla = match b.tone {
         BatteryTone::Plain => pal.text().hsla(),
         BatteryTone::Charging => gpui::rgb(0x3fb950).into(),
+        BatteryTone::Protected => gpui::rgb(PROTECTED_BLUE).into(),
         BatteryTone::Low => gpui::rgb(0xf0a030).into(),
         BatteryTone::Critical => gpui::rgb(0xf0504a).into(),
     };
@@ -878,6 +878,7 @@ fn battery_level_block(b: &super::cc_model::BatteryBlock, pal: Palette, k: f32) 
     .size_full();
     let glyph = b.glyph.map(|g| match g {
         L::Zap => filled_bolt(ink, 11. * k),
+        L::ShieldCheck => bold_shield(ink, 11. * k),
         L::TriangleAlert => bold_exclamation(ink, 11. * k),
         _ => Icon::new(g).size(px(11. * k)).text_color(ink).into_any_element(),
     });
@@ -1033,7 +1034,7 @@ fn ime_button(icon: Option<std::sync::Arc<RenderImage>>, pal: Palette, k: f32) -
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
-        .child(gpui_kit::img(icon).size(px(20. * k)))
+        .child(gpui::img(icon).size(px(20. * k)))
         .into_any_element()
 }
 
@@ -1426,7 +1427,7 @@ impl Render for RightIsland {
                 && status_order::drop_moves(at, insert)
             {
                 let x = insert as f32 * (plan::BUTTON + plan::RIGHT_GAP) - plan::RIGHT_GAP / 2.0;
-                let accent: Hsla = gpui_kit::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
+                let accent: Hsla = gpui::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
                 row = row.child(div().absolute().when(!vertical, |d| d.left(px(x * k - 1.0)).top(px(4. * k)).w(px(2.)).h(px((plan::BUTTON - 8.) * k))).when(vertical, |d| d.top(px(x * k - 1.0)).left(px(4. * k)).h(px(2.)).w(px((plan::BUTTON - 8.) * k))).rounded_full().bg(accent));
             }
             row
