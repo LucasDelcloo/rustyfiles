@@ -3,7 +3,7 @@
 //!
 //! * `tray tell` writes `dock-tray.json` in the settings folder: the dock's process and, in the user's order, each icon's key, tip and
 //!   picture. Only when it is asked for, and only when something changed since: with nobody looking, nothing is written.
-//! * `tray click <left|right> <key>` is a click on that icon where the pointer is, which is over the add-on's picture of it. The key goes
+//! * `tray click <left|double|right> <key>` is a click on that icon where the pointer is, which is over the add-on's picture of it. The key goes
 //!   with the identity it had in the file that was told: another icon that took the key since is never clicked.
 
 use std::cell::RefCell;
@@ -19,7 +19,7 @@ use super::tray_source::{self, IconKey, TrayClick, TrayIcon};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Word {
     Tell,
-    Click { right: bool, key: IconKey },
+    Click { kind: ClickKind, key: IconKey },
 }
 
 impl Word {
@@ -28,12 +28,14 @@ impl Word {
         let word = match parts.next()? {
             "tell" => Word::Tell,
             "click" => {
-                let right = match parts.next()? {
-                    "left" => false,
-                    "right" => true,
+                let kind = match parts.next()? {
+                    "left" => ClickKind::Left,
+                    // (the second click of two, after a "left": some programs open on nothing else)
+                    "double" => ClickKind::LeftDouble,
+                    "right" => ClickKind::Right,
                     _ => return None,
                 };
-                Word::Click { right, key: parts.next()?.parse().ok()? }
+                Word::Click { kind, key: parts.next()?.parse().ok()? }
             }
             _ => return None,
         };
@@ -62,10 +64,9 @@ pub fn say(word: Word, cx: &mut App) {
                 })
                 .detach();
         }
-        Word::Click { right, key } => {
+        Word::Click { kind, key } => {
             let id = TOLD.with(|t| t.borrow().iter().flatten().find(|(k, ..)| *k == key).map(|(_, id, _)| id.clone()));
             let (Some(id), Some(at)) = (id, rf_win::dock::panel::cursor()) else { return };
-            let kind = if right { ClickKind::Right } else { ClickKind::Left };
             if !tray_source::deliver_click(key, TrayClick { kind, at, id }) {
                 log::debug!("tray: a click of an add-on on an icon that is not there any more");
             }
@@ -112,7 +113,9 @@ mod tests {
     #[test]
     fn the_words_are_understood_and_anything_else_is_nothing() {
         assert_eq!(Word::parse("tell\r"), Some(Word::Tell));
-        assert_eq!(Word::parse("click right 77"), Some(Word::Click { right: true, key: 77 }));
+        assert_eq!(Word::parse("click left 77"), Some(Word::Click { kind: ClickKind::Left, key: 77 }));
+        assert_eq!(Word::parse("click double 77"), Some(Word::Click { kind: ClickKind::LeftDouble, key: 77 }));
+        assert_eq!(Word::parse("click right 77"), Some(Word::Click { kind: ClickKind::Right, key: 77 }));
         for no in ["", "click", "click left", "click middle 7", "click left x", "click left 7 8", "tell me"] {
             assert_eq!(Word::parse(no), None, "{no}");
         }

@@ -11,7 +11,7 @@
 //! * `row tell` - that add-on has put a `dock.json` there to be filled (`door`)
 //! * `sides away <...>`, `sides back` - the side islands go while that add-on runs, and come back (`sides`)
 //! * `start away <process id>`, `start back` - the Windows key's Start is that add-on's while it runs, and ours again (`sides`)
-//! * `tray tell`, `tray click <left|right> <key>` - the tray icons for that add-on, and a click on one of them (`door_tray`)
+//! * `tray tell`, `tray click <left|double|right> <key>` - the tray icons for that add-on, and a click on one of them (`door_tray`)
 //! * `restart` - stop as for `stop`, and start again at once (`rustyfiles --shell-restart`): as the Windows shell the guard starts
 //!   it again (exit code 77, which the guard does not count as a crash); beside Explorer it starts a new dock itself
 //! * `size <stamp> <permille> <0|1>` - the Dock page's slider moved (1: it was let go): follow it now, without waiting for the file

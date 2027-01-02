@@ -153,7 +153,7 @@ check that `pid` still runs. `knows` says which of the words below that are mark
 | `start away <pid>` (`start`) | The Windows key opens your own Start, so the dock's stays shut. |
 | `start back` (`start`) | The Windows key's Start is the dock's again. |
 | `tray tell` (`tray`) | Writes the tray icons to `dock-tray.json` beside `dock.json`: each one's `key`, `tip`, size and `rgba` picture (hex). |
-| `tray click <left\|right> <key>` (`tray`) | A click on that icon, at the pointer. |
+| `tray click <left\|double\|right> <key>` (`tray`) | A click on that icon, at the pointer. A double click is `left` and then `double`, the way Windows sends it. |
 
 When your process ends, however it ended, the islands and Start come back by themselves. When it hangs, a tap of the Windows key opens the
 dock's Start: at each tap your windows have a second to answer. A dock that leaves the file empty cannot do any of it: hide the choice from
